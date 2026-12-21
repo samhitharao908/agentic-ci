@@ -1,0 +1,597 @@
+"""Re-run a failed command in an ephemeral container, then delete the checkout.
+
+The checkout is a temporary directory on the host. The command runs in
+``agentic-ci-sandbox:local`` with no network, a read-only root, and no
+Docker socket. The container is removed after the run. ``run_command`` is
+the host executor the tests use. The pipeline does not fall back to it.
+"""
+
+import io
+import os
+import re
+import shlex
+import shutil
+import subprocess
+import tempfile
+import uuid
+import zipfile
+
+from agentic_ci.github import GitHubError, fetch_archive
+
+_ALLOWED = {"ruff", "pytest"}
+_PYTHON = {"python", "python3"}
+_PYTHON_MODULES = {"pytest", "unittest", "compileall", "ruff"}
+_SHELL = set("|&;<>$`")
+_MAX_COMMANDS = 4
+_OUTPUT_LIMIT = 2000
+_PY_LINE = re.compile(r"(?P<path>(?:[\w.-]+/)*[\w.-]+\.py):(?P<line>\d+)")
+SANDBOX_IMAGE = "agentic-ci-sandbox:local"
+_DOCKER_MISSING = (
+    "Docker is not available, so the failed command was not run. "
+    "Install Docker and build the sandbox image: docker build -t {0} sandbox"
+).format(SANDBOX_IMAGE)
+_IMAGE_MISSING = (
+    "The sandbox image {0} is not built, so the failed command was not run. "
+    "From the repo root: docker build -t {0} sandbox"
+).format(SANDBOX_IMAGE)
+
+
+class SandboxError(RuntimeError):
+    pass
+
+
+def commands_from_log(log_text):
+    """Allowlisted commands that appear in a failed job log, in order."""
+    found = []
+    seen = set()
+    for line in (log_text or "").splitlines():
+        stripped = line.strip()
+        if stripped.startswith("##[group]Run "):
+            stripped = stripped[len("##[group]Run ") :].strip()
+        argv = _safe_argv(stripped)
+        if not argv:
+            continue
+        key = tuple(argv)
+        if key in seen:
+            continue
+        seen.add(key)
+        found.append(argv)
+        if len(found) >= _MAX_COMMANDS:
+            break
+    return found
+
+
+def _safe_argv(text):
+    if not text or any(char in text for char in _SHELL):
+        return None
+    try:
+        argv = shlex.split(text)
+    except ValueError:
+        return None
+    if not argv or len(argv) > 20:
+        return None
+    program = os.path.basename(argv[0])
+    if program in _ALLOWED:
+        return argv
+    if (
+        program in _PYTHON
+        and len(argv) >= 3
+        and argv[1] == "-m"
+        and argv[2] in _PYTHON_MODULES
+    ):
+        return argv
+    return None
+
+
+def _accepted_clone_url(url):
+    if url.startswith("https://github.com/") and url.endswith(".git"):
+        return
+    if url.startswith("file://"):
+        return
+    raise SandboxError("Refusing to clone a URL outside GitHub or a local file path.")
+
+
+def _github_repo(clone_url):
+    rest = clone_url[len("https://github.com/") :]
+    if rest.endswith(".git"):
+        rest = rest[: -len(".git")]
+    owner, sep, repo = rest.partition("/")
+    if not sep or not owner or not repo or "/" in repo:
+        raise SandboxError("Could not read the owner and repository from {0}.".format(clone_url))
+    return owner, repo
+
+
+def fix_argv(argv):
+    """A command that writes the mechanical fix, or None when there is not one."""
+    program = os.path.basename(argv[0])
+    if program != "ruff":
+        return None
+    if "check" in argv and "--fix" not in argv:
+        rest = [arg for arg in argv[1:] if arg != "check"]
+        return ["ruff", "check", "--fix"] + rest
+    if "format" in argv and "--check" in argv:
+        rest = [arg for arg in argv[1:] if arg not in ("format", "--check")]
+        return ["ruff", "format"] + rest
+    return None
+
+
+def _child_env():
+    env = os.environ.copy()
+    for key in ("GITHUB_TOKEN", "GH_TOKEN", "GROQ_API_KEY"):
+        env.pop(key, None)
+    env["GIT_TERMINAL_PROMPT"] = "0"
+    return env
+
+
+def _git(argv, cwd, token):
+    command = ["git", "-c", "credential.helper="]
+    command.extend(argv)
+    try:
+        completed = subprocess.run(
+            command,
+            cwd=cwd,
+            env=_child_env(),
+            capture_output=True,
+            text=True,
+            timeout=120,
+        )
+    except subprocess.TimeoutExpired as exc:
+        raise SandboxError("git timed out") from exc
+    except OSError as exc:
+        raise SandboxError("git could not be started: {0}".format(exc)) from exc
+    if completed.returncode != 0:
+        detail = (completed.stderr or completed.stdout or "git failed").strip()
+        if token:
+            detail = detail.replace(token, "***")
+        line = detail.splitlines()[-1] if detail else "git failed"
+        if "Authentication failed" in line or "could not read Username" in line:
+            raise SandboxError(
+                "Could not check out the repository. The token needs Contents: Read."
+            )
+        raise SandboxError(line[:300])
+
+
+def _extract_archive(payload, dest):
+    try:
+        archive = zipfile.ZipFile(io.BytesIO(payload))
+    except zipfile.BadZipFile as exc:
+        raise SandboxError("GitHub did not return a zip of the commit.") from exc
+    names = [name for name in archive.namelist() if name]
+    if not names:
+        raise SandboxError("The commit archive was empty.")
+    prefix = names[0].split("/")[0] + "/"
+    for info in archive.infolist():
+        name = info.filename
+        if not name.startswith(prefix):
+            continue
+        relative = name[len(prefix) :]
+        if not relative or relative.endswith("/"):
+            continue
+        parts = relative.split("/")
+        if ".." in parts or os.path.isabs(relative):
+            continue
+        target = os.path.join(dest, *parts)
+        os.makedirs(os.path.dirname(target), exist_ok=True)
+        with archive.open(info) as source, open(target, "wb") as output:
+            shutil.copyfileobj(source, output)
+
+
+def _baseline(dest):
+    """Make one local commit so later diffs have something to compare."""
+    _git(["init", "--quiet"], cwd=dest, token=None)
+    _git(["add", "-A"], cwd=dest, token=None)
+    _git(
+        [
+            "-c",
+            "user.email=agentic-ci@localhost",
+            "-c",
+            "user.name=agentic-ci",
+            "-c",
+            "commit.gpgsign=false",
+            "commit",
+            "--quiet",
+            "--allow-empty",
+            "-m",
+            "checkout",
+        ],
+        cwd=dest,
+        token=None,
+    )
+
+
+def _checkout_git(clone_url, sha, token, dest):
+    _git(["init", "--quiet", dest], cwd=None, token=None)
+    _git(["remote", "add", "origin", clone_url], cwd=dest, token=token)
+    shallow = True
+    try:
+        _git(["fetch", "--quiet", "--depth", "1", "origin", sha], cwd=dest, token=token)
+    except SandboxError:
+        shallow = False
+        _git(["fetch", "--quiet", "origin"], cwd=dest, token=token)
+    ref = "FETCH_HEAD" if shallow else sha
+    _git(["checkout", "--quiet", ref], cwd=dest, token=None)
+
+
+def _checkout_archive(clone_url, sha, token, dest):
+    owner, repo = _github_repo(clone_url)
+    try:
+        payload = fetch_archive(owner, repo, sha, token)
+    except GitHubError as exc:
+        if exc.status in (401, 403, 404):
+            raise SandboxError(
+                "Could not download the commit (GitHub API {0}). The token needs Contents: Read.".format(
+                    exc.status
+                )
+            ) from exc
+        raise SandboxError(
+            "Could not download the commit (GitHub API {0}).".format(exc.status)
+        ) from exc
+    _extract_archive(payload, dest)
+    _baseline(dest)
+
+
+def checkout(clone_url, sha, token, dest):
+    """Put one commit into dest. GitHub clones use the API token, not git's login."""
+    _accepted_clone_url(clone_url)
+    if clone_url.startswith("https://github.com/"):
+        _checkout_archive(clone_url, sha, token, dest)
+        return
+    _checkout_git(clone_url, sha, token, dest)
+
+
+def _trim(text):
+    flat = (text or "").strip()
+    if len(flat) > _OUTPUT_LIMIT:
+        return flat[-_OUTPUT_LIMIT:]
+    return flat
+
+
+def run_command(argv, cwd, timeout=60):
+    """Run one command on the host. Tests inject this; the pipeline does not."""
+    try:
+        completed = subprocess.run(
+            argv,
+            cwd=cwd,
+            env=_child_env(),
+            capture_output=True,
+            text=True,
+            timeout=timeout,
+        )
+    except subprocess.TimeoutExpired as exc:
+        output = _trim("{0}\n{1}".format(exc.stdout or "", exc.stderr or ""))
+        return {"argv": list(argv), "returncode": None, "output": output, "note": "timed out"}
+    except OSError as exc:
+        return {
+            "argv": list(argv),
+            "returncode": None,
+            "output": "",
+            "note": "could not start {0}: {1}".format(argv[0], exc.strerror or exc),
+        }
+    output = _trim("{0}\n{1}".format(completed.stdout or "", completed.stderr or ""))
+    return {"argv": list(argv), "returncode": completed.returncode, "output": output, "note": ""}
+
+
+def _command_allowed(argv):
+    try:
+        tokens = [str(part) for part in argv]
+    except TypeError:
+        return False
+    if not tokens:
+        return False
+    return _safe_argv(shlex.join(tokens)) == tokens
+
+
+def _docker_cli_env():
+    """Environment for the docker client. Secrets stay out; the container still gets none of this."""
+    env = os.environ.copy()
+    for key in ("GITHUB_TOKEN", "GH_TOKEN", "GROQ_API_KEY"):
+        env.pop(key, None)
+    return env
+
+
+def docker_argv(argv, work, name):
+    """Build a restricted ``docker run`` for one allowlisted command.
+
+    The checkout is mounted at ``/work``. The container has no network, a
+    read-only root, and no Docker socket. Mounting the socket would give the
+    command root-equivalent control of the host.
+    """
+    mount = "{0}:/work:rw".format(os.path.abspath(work))
+    user = "{0}:{1}".format(os.getuid(), os.getgid())
+    return [
+        "docker",
+        "run",
+        "--rm",
+        "--name",
+        name,
+        "--network",
+        "none",
+        "--cap-drop",
+        "ALL",
+        "--security-opt",
+        "no-new-privileges",
+        "--pids-limit",
+        "128",
+        "--memory",
+        "512m",
+        "--cpus",
+        "1",
+        "--read-only",
+        "--tmpfs",
+        "/tmp:rw,nosuid,nodev,mode=1777,size=64m",
+        "--pull",
+        "never",
+        "-w",
+        "/work",
+        "-v",
+        mount,
+        "--user",
+        user,
+        "-e",
+        "HOME=/tmp",
+        "-e",
+        "PYTHONDONTWRITEBYTECODE=1",
+        "-e",
+        "RUFF_CACHE_DIR=/tmp/ruff",
+        "-e",
+        "XDG_CACHE_HOME=/tmp",
+        SANDBOX_IMAGE,
+        *list(argv),
+    ]
+
+
+def _assert_restricted(command):
+    if "--privileged" in command or "docker.sock" in " ".join(command):
+        raise SandboxError("Refusing to start a sandbox with host Docker access.")
+    if command[command.index("--network") + 1] != "none":
+        raise SandboxError("Refusing to start a sandbox with network access.")
+
+
+def _run_docker(command, timeout):
+    try:
+        return subprocess.run(
+            command,
+            capture_output=True,
+            text=True,
+            timeout=timeout,
+            stdin=subprocess.DEVNULL,
+            env=_docker_cli_env(),
+        )
+    except FileNotFoundError as exc:
+        raise SandboxError(_DOCKER_MISSING) from exc
+    except subprocess.TimeoutExpired:
+        raise
+    except OSError as exc:
+        raise SandboxError("Docker could not be started: {0}".format(exc.strerror or exc)) from exc
+
+
+def _ensure_sandbox_image():
+    try:
+        completed = _run_docker(
+            ["docker", "image", "inspect", "--format", "{{.Id}}", SANDBOX_IMAGE],
+            timeout=30,
+        )
+    except subprocess.TimeoutExpired as exc:
+        raise SandboxError("Docker did not answer while checking the sandbox image.") from exc
+    if completed.returncode != 0:
+        raise SandboxError(_IMAGE_MISSING)
+
+
+def _remove_container(name):
+    try:
+        _run_docker(["docker", "rm", "-f", name], timeout=30)
+    except (SandboxError, subprocess.TimeoutExpired):
+        return
+
+
+def _container_name():
+    return "agentic-ci-{0}".format(uuid.uuid4().hex[:12])
+
+
+def run_in_docker(argv, cwd, timeout=60):
+    """Run one allowlisted command in a throwaway container and remove it."""
+    if not _command_allowed(argv):
+        raise SandboxError("Refusing to run a command outside the allowlist.")
+    _ensure_sandbox_image()
+    name = _container_name()
+    command = docker_argv(argv, cwd, name)
+    _assert_restricted(command)
+    try:
+        completed = _run_docker(command, timeout)
+    except subprocess.TimeoutExpired as exc:
+        _remove_container(name)
+        output = _trim("{0}\n{1}".format(exc.stdout or "", exc.stderr or ""))
+        return {"argv": list(argv), "returncode": None, "output": output, "note": "timed out"}
+    output = _trim("{0}\n{1}".format(completed.stdout or "", completed.stderr or ""))
+    if completed.returncode == 125:
+        detail = output or "Docker failed to start the sandbox."
+        raise SandboxError(detail[:300])
+    if completed.returncode == 127:
+        raise SandboxError(
+            "The sandbox image has no {0}. Rebuild it with: docker build -t {1} sandbox".format(
+                argv[0], SANDBOX_IMAGE
+            )
+        )
+    return {"argv": list(argv), "returncode": completed.returncode, "output": output, "note": ""}
+
+
+def _git_diff(cwd):
+    completed = subprocess.run(
+        ["git", "-c", "credential.helper=", "diff", "--no-ext-diff", "--"],
+        cwd=cwd,
+        env=_child_env(),
+        capture_output=True,
+        text=True,
+        timeout=30,
+    )
+    if completed.returncode != 0:
+        return ""
+    return _trim(completed.stdout)
+
+
+def source_snippets(root, text, window=3, limit=4):
+    """Lines around each path:line mentioned in command output."""
+    found = []
+    seen = set()
+    root_abs = os.path.abspath(root)
+    for match in _PY_LINE.finditer(text or ""):
+        path = match.group("path")
+        line_no = int(match.group("line"))
+        if path in seen:
+            continue
+        seen.add(path)
+        full = os.path.abspath(os.path.join(root, path))
+        if full != root_abs and not full.startswith(root_abs + os.sep):
+            continue
+        if not os.path.isfile(full):
+            continue
+        with open(full, encoding="utf-8", errors="replace") as handle:
+            lines = handle.read().splitlines()
+        if line_no < 1 or line_no > len(lines):
+            continue
+        start = max(1, line_no - window)
+        end = min(len(lines), line_no + window)
+        body = "\n".join("{0}|{1}".format(number, lines[number - 1]) for number in range(start, end + 1))
+        found.append({"path": path, "line": line_no, "body": body})
+        if len(found) >= limit:
+            break
+    return found
+
+
+def _with_fix(result, work, timeout, runner):
+    """Try a mechanical fix and keep the diff when the command then passes."""
+    result["snippets"] = source_snippets(work, result.get("output") or "")
+    result["diff"] = ""
+    result["after"] = None
+    fixer = fix_argv(result["argv"])
+    if not fixer:
+        return result
+    runner(fixer, work, timeout=timeout)
+    diff = _git_diff(work)
+    result["fix_argv"] = fixer
+    result["diff"] = diff
+    if not diff:
+        return result
+    again = runner(result["argv"], work, timeout=timeout)
+    result["after"] = again["returncode"]
+    result["after_output"] = again["output"]
+    return result
+
+
+def reproduce(clone_url, sha, token, commands, timeout=60, runner=None):
+    """Check out one commit, run commands in the sandbox, try a mechanical fix, delete the tree."""
+    if not commands:
+        return []
+    _accepted_clone_url(clone_url)
+    execute = runner or run_in_docker
+    work = tempfile.mkdtemp(prefix="agentic-ci-")
+    try:
+        if execute is run_in_docker:
+            _ensure_sandbox_image()
+        checkout(clone_url, sha, token, work)
+        results = []
+        for argv in commands:
+            result = execute(argv, work, timeout=timeout)
+            if result["returncode"] not in (0, None):
+                result = _with_fix(result, work, timeout, execute)
+            else:
+                result["snippets"] = []
+                result["diff"] = ""
+                result["after"] = None
+            results.append(result)
+        return results
+    finally:
+        shutil.rmtree(work, ignore_errors=True)
+
+
+def verify_diff(clone_url, sha, token, commands, diff_text, timeout=60, runner=None):
+    """Apply a diff in a fresh checkout and re-run the commands in the sandbox."""
+    _accepted_clone_url(clone_url)
+    execute = runner or run_in_docker
+    work = tempfile.mkdtemp(prefix="agentic-ci-")
+    try:
+        if execute is run_in_docker:
+            _ensure_sandbox_image()
+        checkout(clone_url, sha, token, work)
+        applied = subprocess.run(
+            ["git", "apply", "--whitespace=nowarn", "-"],
+            cwd=work,
+            input=diff_text if diff_text.endswith("\n") else diff_text + "\n",
+            text=True,
+            capture_output=True,
+            timeout=30,
+        )
+        if applied.returncode != 0:
+            detail = (applied.stderr or "git apply failed").strip()
+            if token:
+                detail = detail.replace(token, "***")
+            return {"applied": False, "note": detail[:300], "results": []}
+        try:
+            results = [execute(argv, work, timeout=timeout) for argv in commands]
+        except SandboxError as exc:
+            return {"applied": True, "note": str(exc), "results": []}
+        return {"applied": True, "note": "", "results": results}
+    except SandboxError as exc:
+        return {"applied": False, "note": str(exc), "results": []}
+    finally:
+        shutil.rmtree(work, ignore_errors=True)
+
+
+def files_after_diff(clone_url, sha, token, diff_text):
+    """Apply a diff in a throwaway checkout and return the changed files."""
+    _accepted_clone_url(clone_url)
+    if not (diff_text or "").strip():
+        raise SandboxError("No diff to apply.")
+    work = tempfile.mkdtemp(prefix="agentic-ci-")
+    try:
+        checkout(clone_url, sha, token, work)
+        applied = subprocess.run(
+            ["git", "apply", "--whitespace=nowarn", "-"],
+            cwd=work,
+            input=diff_text if diff_text.endswith("\n") else diff_text + "\n",
+            text=True,
+            capture_output=True,
+            timeout=30,
+        )
+        if applied.returncode != 0:
+            detail = (applied.stderr or "git apply failed").strip()
+            if token:
+                detail = detail.replace(token, "***")
+            raise SandboxError(detail[:300])
+        _git(["add", "-A"], cwd=work, token=None)
+        listed = subprocess.run(
+            ["git", "-c", "credential.helper=", "diff", "--cached", "--name-status", "--"],
+            cwd=work,
+            capture_output=True,
+            text=True,
+            timeout=30,
+        )
+        if listed.returncode != 0:
+            raise SandboxError("Could not list files changed by the diff.")
+        changes = []
+        root = os.path.abspath(work)
+        for line in listed.stdout.splitlines():
+            if not line.strip() or "\t" not in line:
+                continue
+            status, path = line.split("\t", 1)
+            path = path.strip()
+            if status.startswith("R") and "\t" in path:
+                path = path.split("\t")[-1]
+            full = os.path.abspath(os.path.join(work, path))
+            if full != root and not full.startswith(root + os.sep):
+                raise SandboxError("Refusing to read a path outside the checkout.")
+            if status.startswith("D"):
+                changes.append({"path": path, "content": None, "deleted": True, "mode": "100644"})
+                continue
+            try:
+                with open(full, "r", encoding="utf-8") as handle:
+                    content = handle.read()
+            except UnicodeDecodeError as exc:
+                raise SandboxError("The diff changed a non-text file: {0}".format(path)) from exc
+            mode = "100755" if os.access(full, os.X_OK) else "100644"
+            changes.append({"path": path, "content": content, "deleted": False, "mode": mode})
+        if not changes:
+            raise SandboxError("The diff did not change any files.")
+        return changes
+    finally:
+        shutil.rmtree(work, ignore_errors=True)

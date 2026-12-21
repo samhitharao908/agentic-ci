@@ -1,0 +1,372 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Agentic CI Console (mock)</title>
+<style>
+:root{--bg:#f5f7fb;--panel:#ffffff;--panel2:#eef2f8;--line:#dde3ee;--text:#1a2233;--muted:#5f6b85;--ok:#1f9d5c;--warn:#b7791f;--bad:#d64541;--info:#2f6fe0;--accent:#6a4df0}
+*{box-sizing:border-box}
+body{margin:0;font:14px/1.45 -apple-system,"Segoe UI",Roboto,sans-serif;background:var(--bg);color:var(--text);display:grid;grid-template-columns:220px 1fr;min-height:100vh}
+aside{background:var(--panel);border-right:1px solid var(--line);padding:18px 12px}
+.brand{font-weight:700;font-size:15px;padding:6px 10px 18px}
+.brand span{color:var(--accent)}
+nav button{display:flex;width:100%;align-items:center;gap:10px;background:none;border:0;color:var(--muted);padding:9px 10px;border-radius:8px;cursor:pointer;font:inherit;text-align:left}
+nav button.on,nav button:hover{background:var(--panel2);color:var(--text)}
+.count{margin-left:auto;background:var(--line);border-radius:10px;padding:0 7px;font-size:12px}
+.side-foot{margin-top:24px;padding:10px;font-size:12px;color:var(--muted);border-top:1px solid var(--line)}
+main{padding:22px 26px;min-width:0}
+header{display:flex;align-items:center;gap:14px;flex-wrap:wrap;margin-bottom:16px}
+h1{font-size:20px;margin:0}
+.gate{padding:4px 10px;border-radius:6px;font-weight:600;font-size:12px;background:rgba(229,83,75,.15);color:var(--bad);border:1px solid rgba(229,83,75,.4)}
+.mock{margin-left:auto;font-size:12px;color:var(--warn);border:1px dashed var(--warn);padding:4px 10px;border-radius:6px}
+.kpis{display:grid;grid-template-columns:repeat(5,1fr);gap:12px;margin-bottom:18px}
+.kpi{background:var(--panel);border:1px solid var(--line);border-radius:10px;padding:14px}
+.kpi .v{font-size:24px;font-weight:700}
+.kpi .l{color:var(--muted);font-size:11px;text-transform:uppercase;letter-spacing:.05em}
+.kpi .d{font-size:12px;margin-top:4px;color:var(--muted)}
+.up{color:var(--ok)}.down{color:var(--bad)}
+.card{background:var(--panel);border:1px solid var(--line);border-radius:10px;overflow:hidden}
+.toolbar{display:flex;gap:10px;padding:12px;border-bottom:1px solid var(--line);flex-wrap:wrap;align-items:center}
+select,input{background:var(--panel2);color:var(--text);border:1px solid var(--line);border-radius:7px;padding:7px 9px;font:inherit}
+.chip{border:1px solid var(--line);background:none;color:var(--muted);border-radius:16px;padding:4px 11px;cursor:pointer;font:inherit;font-size:12px}
+.chip.on{background:var(--info);border-color:var(--info);color:#fff}
+.scroll{overflow:auto}
+table{width:100%;border-collapse:collapse;min-width:900px}
+th{text-align:left;font-size:11px;text-transform:uppercase;letter-spacing:.05em;color:var(--muted);padding:10px 12px;border-bottom:1px solid var(--line);font-weight:600;white-space:nowrap}
+td{padding:11px 12px;border-bottom:1px solid var(--line);vertical-align:middle;white-space:nowrap}
+tr.row{cursor:pointer}
+tr.row:hover td{background:var(--panel2)}
+.pill{display:inline-block;padding:2px 9px;border-radius:10px;font-size:12px;font-weight:600}
+.p-pass{background:rgba(47,181,115,.15);color:var(--ok)}
+.p-fail{background:rgba(229,83,75,.15);color:var(--bad)}
+.p-warn{background:rgba(232,163,61,.15);color:var(--warn)}
+.p-info{background:rgba(76,141,255,.15);color:var(--info)}
+.p-mute{background:var(--line);color:var(--muted)}
+.mono{font-family:ui-monospace,Menlo,Consolas,monospace;font-size:12px;color:var(--muted)}
+.bar{height:6px;background:var(--line);border-radius:4px;overflow:hidden;width:110px;display:inline-block;vertical-align:middle;margin-right:6px}
+.bar i{display:block;height:100%;background:var(--ok)}
+.bar i.warn{background:var(--warn)}
+.bar i.bad{background:var(--bad)}
+.drawer{position:fixed;top:0;right:0;width:min(580px,100%);height:100%;background:var(--panel);border-left:1px solid var(--line);box-shadow:-10px 0 30px rgba(20,30,60,.15);padding:22px;overflow:auto;transform:translateX(105%);transition:transform .2s;z-index:5}
+.drawer.open{transform:none}
+.drawer h2{margin:0 0 4px;font-size:17px}
+.sec{margin:18px 0 8px;font-size:11px;text-transform:uppercase;letter-spacing:.05em;color:var(--muted)}
+pre{background:#f4f6fa;border:1px solid var(--line);border-radius:8px;padding:12px;overflow:auto;font:12px/1.5 ui-monospace,Menlo,Consolas,monospace;margin:0;white-space:pre}
+.add{color:var(--ok)}.del{color:var(--bad)}
+.meta{display:grid;grid-template-columns:1fr 1fr 1fr;gap:10px}
+.meta div{background:var(--panel2);border-radius:8px;padding:9px}
+.meta b{display:block;font-size:11px;color:var(--muted);font-weight:600;text-transform:uppercase;letter-spacing:.04em}
+.actions{display:flex;gap:8px;margin-top:20px;flex-wrap:wrap}
+.btn{border-radius:7px;padding:9px 14px;font-family:inherit;font-size:13px;font-weight:600;cursor:pointer;border:1px solid var(--line);background:var(--panel2);color:var(--text)}
+.b-ok{background:var(--ok);border-color:var(--ok);color:#fff}
+.b-bad{background:transparent;color:var(--bad);border-color:var(--bad)}
+.close{float:right;background:none;border:0;color:var(--muted);font-size:22px;cursor:pointer;line-height:1}
+.toast{position:fixed;bottom:20px;left:50%;transform:translateX(-50%);background:var(--panel2);border:1px solid var(--line);padding:10px 16px;border-radius:8px;display:none;z-index:9}
+.empty{padding:30px;text-align:center;color:var(--muted)}
+.audit{list-style:none;margin:0;padding:0}
+.audit li{display:grid;grid-template-columns:150px 150px 1fr;gap:12px;padding:12px;border-bottom:1px solid var(--line)}
+.stats{display:flex;gap:18px;padding:12px;border-bottom:1px solid var(--line);color:var(--muted);font-size:12px;flex-wrap:wrap}
+@media(max-width:1000px){body{grid-template-columns:1fr}aside{display:none}.kpis{grid-template-columns:repeat(2,1fr)}}
+</style>
+</head>
+<body>
+
+<aside>
+  <div class="brand">Agentic <span>CI</span> Console</div>
+  <nav>
+    <button class="on" data-tab="failures">Failures <span class="count" id="n-fail"></span></button>
+    <button data-tab="memory">Skill memory <span class="count" id="n-mem"></span></button>
+    <button data-tab="audit">Audit trail</button>
+  </nav>
+  <div class="side-foot">Project: <b>payments-platform</b><br>Environment: client network<br>Agent v0.4.1 (mock)</div>
+</aside>
+
+<main>
+  <header>
+    <h1 id="title">Failures</h1>
+    <span class="gate">Agent gate: 2 items need review</span>
+    <span class="mock">MOCK DATA · illustrative only</span>
+  </header>
+
+  <div class="kpis">
+    <div class="kpi"><div class="l">Failures handled (7d)</div><div class="v">142</div><div class="d"><span class="up">▲ 12%</span> vs prior week</div></div>
+    <div class="kpi"><div class="l">Auto-fix acceptance</div><div class="v">64%</div><div class="d"><span class="up">▲ 5 pts</span> accepted of verified</div></div>
+    <div class="kpi"><div class="l">Skill memory hits</div><div class="v">38%</div><div class="d">54 runs skipped the LLM</div></div>
+    <div class="kpi"><div class="l">Tokens saved (est.)</div><div class="v">1.9M</div><div class="d">≈ $11.40 at list price</div></div>
+    <div class="kpi"><div class="l">Pending approvals</div><div class="v" style="color:var(--warn)">2</div><div class="d">1 skill entry · 1 PR</div></div>
+  </div>
+
+  <div class="card" id="view"></div>
+</main>
+
+<div class="drawer" id="drawer"></div>
+<div class="toast" id="toast"></div>
+
+<script>
+const failures = [
+  {id:"RUN-18342", when:"4 min ago", repo:"payments-api", plat:"GitHub", type:"test", sig:"ValueError: naive datetime", route:"Self-heal", sandbox:"pass", outcome:"Suggested", memory:true, tokens:0, cost:0,
+   log:"FAILED tests/test_dates.py::test_parse_utc\n  ValueError: naive datetime\n  src/dates.py:14  dt.astimezone(timezone.utc)",
+   diff:[["-","    return datetime.fromisoformat(value).astimezone(timezone.utc)"],["+","    dt = datetime.fromisoformat(value)"],["+","    return (dt if dt.tzinfo else dt.replace(tzinfo=timezone.utc)).astimezone(timezone.utc)"]],
+   out:"12 passed in 0.84s\nSandbox container ephemeral, destroyed after run"},
+  {id:"RUN-18339", when:"22 min ago", repo:"ledger-svc", plat:"GitLab", type:"test", sig:"AssertionError: snapshot mismatch", route:"Self-heal", sandbox:"pass", outcome:"PR raised", memory:false, tokens:18400, cost:0.21,
+   log:"FAILED tests/test_export.py::test_csv_shape\n  AssertionError: snapshot mismatch (column order)",
+   diff:[["-","    cols = ['id', 'amount', 'currency']"],["+","    cols = ['id', 'currency', 'amount']"]],
+   out:"38 passed in 2.10s"},
+  {id:"RUN-18331", when:"41 min ago", repo:"web-checkout", plat:"Azure DevOps", type:"build", sig:"Module not found: @ui/tokens", route:"Self-heal", sandbox:"fail", outcome:"Comment only", memory:false, tokens:22100, cost:0.27,
+   log:"Error: Cannot resolve '@ui/tokens' from src/theme.ts",
+   diff:[["+","// no safe patch found: alias missing in tsconfig paths"]],
+   out:"Build failed after patch attempt (exit 2)\nExplanation posted, no suggestion"},
+  {id:"RUN-18320", when:"1 h ago", repo:"payments-api", plat:"GitHub", type:"test", sig:"Redis timeout (flaky)", route:"Verify", sandbox:"pass", outcome:"Pending approval", memory:true, tokens:0, cost:0,
+   log:"test_cache.py::test_warm_path  TimeoutError after 2.0s",
+   diff:[["+","# generated: retry-once wrapper around cache warm assertion"]],
+   out:"Verification tests: 3 new, all passing"},
+  {id:"RUN-18302", when:"3 h ago", repo:"fraud-rules", plat:"GitLab", type:"lint", sig:"E501 line too long", route:"Self-heal", sandbox:"pass", outcome:"Accepted", memory:true, tokens:0, cost:0,
+   log:"src/rules.py:88:121: E501 line too long (121 > 100)",
+   diff:[["-","    if score > threshold and velocity > limit and region in allowed_regions_list:"],["+","    if (score > threshold and velocity > limit"],["+","            and region in allowed_regions_list):"]],
+   out:"Lint clean"},
+  {id:"RUN-18288", when:"5 h ago", repo:"reporting-ui", plat:"GitHub", type:"test", sig:"Locator timeout: #export-btn", route:"Self-heal", sandbox:"fail", outcome:"Rejected", memory:false, tokens:15800, cost:0.18,
+   log:"Timeout waiting for selector #export-btn",
+   diff:[["-","    await page.click('#export-btn')"],["+","    await page.click('[data-testid=export]')"]],
+   out:"1 failed, 11 passed. Reviewer rejected: selector change is not the root cause."},
+  {id:"RUN-18274", when:"yesterday", repo:"ledger-svc", plat:"Azure DevOps", type:"test", sig:"KeyError: 'tenant_id'", route:"Verify", sandbox:"pass", outcome:"Suggested", memory:false, tokens:9300, cost:0.11,
+   log:"Verification: generated 4 assertions for export_tenant()",
+   diff:[["+","def test_export_requires_tenant():"],["+","    with pytest.raises(KeyError):"],["+","        export_tenant({})"]],
+   out:"4 passed in 0.31s"}
+];
+
+const entries = [
+  {id:"PAT-0007", title:"Naive datetime after dependency bump", score:92, hits:31, age:"23 d", status:"Approved"},
+  {id:"PAT-0012", title:"Snapshot drift in JSON fixtures", score:74, hits:9, age:"61 d", status:"Approved"},
+  {id:"PAT-0019", title:"Missing null guard in payout parser", score:88, hits:14, age:"5 d", status:"Pending review"},
+  {id:"PAT-0021", title:"Candidate duplicate of PAT-0007", score:55, hits:0, age:"2 d", status:"Flagged duplicate"},
+  {id:"PAT-0003", title:"Flaky Redis timeout (retry only)", score:38, hits:2, age:"140 d", status:"Stale"}
+];
+
+// Exact markdown each entry holds in skill.md
+const bodies = {
+  "PAT-0007": "### [PAT-0007] Naive datetime after dependency bump\n- Fingerprint: ValueError: naive datetime in src/dates.py\n- Failure type: test\n- Fix summary: attach UTC when tzinfo is missing\n- Files touched: src/dates.py\n- Verified: run RUN-18342, sandbox passed 12/12\n- Accepted: 2026-11-18 by priya.n\n- Hits: 31",
+  "PAT-0012": "### [PAT-0012] Snapshot drift in JSON fixtures\n- Fingerprint: snapshot mismatch in tests/fixtures/*.json\n- Failure type: test\n- Fix summary: regenerate fixture with stable key order\n- Files touched: tests/fixtures/orders.json\n- Verified: run RUN-18102, sandbox passed\n- Accepted: 2026-10-09 by priya.n\n- Hits: 9",
+  "PAT-0019": "### [PAT-0019] Missing null guard in payout parser\n- Fingerprint: TypeError: NoneType in payouts/parser.py\n- Failure type: test\n- Fix summary: return empty payout list when account block is missing\n- Files touched: payouts/parser.py\n- Verified: run RUN-18351, sandbox passed 27/27\n- Accepted: pending review (proposed by agent)\n- Hits: 14",
+  "PAT-0021": "### [PAT-0021] Candidate duplicate of PAT-0007\n- Fingerprint: ValueError: naive datetime in src/dates.py\n- Status: flagged as duplicate, merge into PAT-0007\n- Hits: 0",
+  "PAT-0003": "### [PAT-0003] Flaky Redis timeout (retry only)\n- Fingerprint: TimeoutError in test_cache.py\n- Fix summary: retry-once wrapper\n- Status: stale, no hits in 90 days\n- Hits: 2"
+};
+
+const audit = [
+  {t:"Dec 09 14:12", who:"priya.n", act:"Accepted suggestion", what:"RUN-18302 · fraud-rules · E501 wrap"},
+  {t:"Dec 09 13:40", who:"agent", act:"Proposed memory entry", what:"PAT-0019 · payout parser null guard"},
+  {t:"Dec 09 11:05", who:"marco.r", act:"Rejected suggestion", what:"RUN-18288 · reviewer: root cause not fixed"},
+  {t:"Dec 08 17:31", who:"sam.t", act:"Deleted memory entry", what:"PAT-0009 · superseded by PAT-0007"},
+  {t:"Dec 08 16:02", who:"agent", act:"Skill hit, LLM skipped", what:"RUN-18320 · PAT-0003 retry wrapper"},
+  {t:"Dec 08 09:47", who:"priya.n", act:"Approved memory entry", what:"PAT-0012 · JSON fixture drift"}
+];
+
+let tab = "failures";
+let filter = {plat:"all", type:"all", out:"all"};
+let openId = null;
+
+const $ = s => document.querySelector(s);
+const outClass = {"Suggested":"p-info","PR raised":"p-info","Comment only":"p-mute","Accepted":"p-pass","Rejected":"p-fail","Pending approval":"p-warn"};
+const esc = s => String(s).replace(/&/g,"&amp;").replace(/</g,"&lt;").replace(/>/g,"&gt;");
+const opts = (arr, key) => ["all", ...new Set(arr.map(x => x[key]))].map(v => `<option value="${v}">${v==="all" ? "All" : v}</option>`).join("");
+
+function setFilter(k, v){ filter[k] = v; render(); }
+
+function renderFailures(){
+  const rows = failures.filter(f =>
+    (filter.plat==="all" || f.plat===filter.plat) &&
+    (filter.type==="all" || f.type===filter.type) &&
+    (filter.out==="all" || f.outcome===filter.out));
+  const outs = ["all","Suggested","PR raised","Comment only","Pending approval","Accepted","Rejected"];
+  return `
+  <div class="toolbar">
+    <select onchange="setFilter('plat',this.value)">${opts(failures,'plat').replace(`value="${filter.plat}"`,`value="${filter.plat}" selected`)}</select>
+    <select onchange="setFilter('type',this.value)">${opts(failures,'type').replace(`value="${filter.type}"`,`value="${filter.type}" selected`)}</select>
+    ${outs.map(o => `<button class="chip ${filter.out===o?'on':''}" onclick="setFilter('out','${o}')">${o==='all'?'All outcomes':o}</button>`).join("")}
+    <input placeholder="Search (mock, not wired)" style="margin-left:auto;width:200px">
+  </div>
+  <div class="stats"><span>${rows.length} runs shown</span><span>Route: self-heal or verify</span><span>Sandbox: ephemeral Docker</span></div>
+  <div class="scroll"><table>
+    <thead><tr><th>Run</th><th>When</th><th>Repo</th><th>Platform</th><th>Type</th><th>Failure signature</th><th>Route</th><th>Sandbox</th><th>Outcome</th><th>Memory</th><th>Tokens</th><th>Cost</th></tr></thead>
+    <tbody>
+    ${rows.length ? rows.map(f => `
+      <tr class="row" onclick="openRun('${f.id}')">
+        <td class="mono">${f.id}</td>
+        <td>${f.when}</td>
+        <td><b>${f.repo}</b></td>
+        <td>${f.plat}</td>
+        <td>${f.type}</td>
+        <td class="mono">${esc(f.sig)}</td>
+        <td>${f.route}</td>
+        <td><span class="pill ${f.sandbox==='pass'?'p-pass':'p-fail'}">${f.sandbox==='pass'?'Verified':'Failed'}</span></td>
+        <td><span class="pill ${outClass[f.outcome]}">${f.outcome}</span></td>
+        <td>${f.memory ? '<span class="pill p-pass">hit</span>' : '<span class="pill p-mute">miss</span>'}</td>
+        <td class="mono">${f.tokens.toLocaleString()}</td>
+        <td class="mono">$${f.cost.toFixed(2)}</td>
+      </tr>`).join("") : `<tr><td colspan="12" class="empty">No runs match these filters.</td></tr>`}
+    </tbody>
+  </table></div>`;
+}
+
+function renderMemory(){
+  const used = entries.length;
+  const sizeKB = 14;
+  return `
+  <div class="stats">
+    <span>Entries <b style="color:var(--text)">${used}</b> / limit 200</span>
+    <span>File size <b style="color:var(--text)">${sizeKB} KB</b> / limit 64 KB</span>
+    <span>Changes are versioned. Deletes need approval.</span>
+    <button class="btn" style="padding:5px 10px" onclick="openFile()">View full skill.md</button>
+  </div>
+  <div class="scroll"><table>
+    <thead><tr><th>ID</th><th>Pattern</th><th>Score</th><th>Hits</th><th>Age</th><th>Status</th><th></th></tr></thead>
+    <tbody>
+    ${entries.map(e => {
+      const c = e.score>=80 ? "" : e.score>=50 ? "warn" : "bad";
+      const pc = e.status==="Approved" ? "p-pass" : e.status==="Stale" || e.status.startsWith("Flagged") ? "p-warn" : "p-info";
+      return `<tr>
+        <td class="mono">${e.id}</td>
+        <td><a href="#" onclick="openEntry('${e.id}');return false" style="color:var(--text);font-weight:600;text-decoration:none">${e.title}</a></td>
+        <td><span class="bar"><i class="${c}" style="width:${e.score}%"></i></span><span class="mono">${e.score}</span></td>
+        <td>${e.hits}</td>
+        <td>${e.age}</td>
+        <td><span class="pill ${pc}">${e.status}</span></td>
+        <td>
+          ${e.status==="Approved" ? "" : `<button class="btn b-ok" onclick="approveEntry('${e.id}')">Approve</button> `}
+          <button class="btn b-bad" onclick="deleteEntry('${e.id}')">Delete</button>
+        </td>
+      </tr>`;}).join("")}
+    </tbody>
+  </table></div>`;
+}
+
+function renderAudit(){
+  return `<ul class="audit">${audit.map(a => `
+    <li><span class="mono">${a.t}</span><span><b>${a.who}</b></span><span>${a.act}: <span class="mono">${esc(a.what)}</span></span></li>`).join("")}
+  </ul>`;
+}
+
+function render(){
+  const titles = {failures:"Failures", memory:"Skill memory", audit:"Audit trail"};
+  $("#title").textContent = titles[tab];
+  document.querySelectorAll("nav button").forEach(b => b.classList.toggle("on", b.dataset.tab===tab));
+  $("#n-fail").textContent = failures.length;
+  $("#n-mem").textContent = entries.length;
+  const v = {failures: renderFailures, memory: renderMemory, audit: renderAudit}[tab]();
+  $("#view").innerHTML = v;
+}
+
+function openRun(id){
+  const f = failures.find(x => x.id===id);
+  openId = id;
+  $("#drawer").innerHTML = `
+    <button class="close" onclick="closeDrawer()">×</button>
+    <div class="mono">${f.id} · ${f.plat} · ${f.repo}</div>
+    <h2>${esc(f.sig)}</h2>
+    <div style="margin:8px 0 14px"><span class="pill ${outClass[f.outcome]}">${f.outcome}</span></div>
+
+    <div class="meta">
+      <div><b>Route</b>${f.route}</div>
+      <div><b>Sandbox</b>${f.sandbox==='pass' ? 'Verified' : 'Failed'}</div>
+      <div><b>Memory</b>${f.memory ? 'Hit, LLM skipped' : 'Miss'}</div>
+      <div><b>Tokens</b>${f.tokens.toLocaleString()}</div>
+      <div><b>Cost</b>$${f.cost.toFixed(2)}</div>
+      <div><b>When</b>${f.when}</div>
+    </div>
+
+    <div class="sec">Failure log (redacted)</div>
+    <pre>${esc(f.log)}</pre>
+
+    <div class="sec">Proposed change</div>
+    <pre>${f.diff.map(([s,t]) => `<span class="${s==='+'?'add':s==='-'?'del':''}">${s} ${esc(t)}</span>`).join("\n")}</pre>
+
+    <div class="sec">Sandbox output</div>
+    <pre>${esc(f.out)}</pre>
+
+    <div class="actions">
+      <button class="btn b-ok" onclick="decide('Accepted')">Accept and apply</button>
+      <button class="btn b-bad" onclick="decide('Rejected')">Reject</button>
+      <button class="btn" onclick="toast('Mock: would open PR or comment')">Open as PR</button>
+    </div>`;
+  $("#drawer").classList.add("open");
+}
+function closeDrawer(){ $("#drawer").classList.remove("open"); }
+
+function decide(outcome){
+  const f = failures.find(x => x.id===openId);
+  f.outcome = outcome;
+  closeDrawer();
+  toast(`${f.id} marked ${outcome.toLowerCase()} (mock)`);
+  render();
+}
+
+function approveEntry(id){
+  const e = entries.find(x => x.id===id);
+  e.status = "Approved";
+  toast(`${id} approved into skill.md (mock)`);
+  render();
+}
+function deleteEntry(id){
+  const i = entries.findIndex(x => x.id===id);
+  entries.splice(i,1);
+  toast(`${id} deleted (mock). Versioned, reversible.`);
+  render();
+}
+
+function openEntry(id){
+  const e = entries.find(x => x.id===id);
+  $("#drawer").innerHTML = `
+    <button class="close" onclick="closeDrawer()">×</button>
+    <div class="mono">${e.id} · score ${e.score} · ${e.hits} hits</div>
+    <h2>${esc(e.title)}</h2>
+    <div style="margin:8px 0 14px"><span class="pill ${e.status==='Approved'?'p-pass':'p-warn'}">${e.status}</span></div>
+    <div class="sec">Exactly what the agent will reuse</div>
+    <pre>${esc(bodies[e.id])}</pre>
+    <div class="sec">What this means</div>
+    <p style="color:var(--muted);margin:0">When a run's failure fingerprint matches this entry, the agent applies the fix summary. The sandbox verifies the result before any suggestion is posted.</p>
+    <div class="actions">
+      ${e.status==='Approved' ? '' : `<button class="btn b-ok" onclick="approveEntry('${e.id}');openEntry('${e.id}')">Approve</button>`}
+      <button class="btn b-bad" onclick="deleteEntry('${e.id}');closeDrawer()">Delete</button>
+      <button class="btn" onclick="openFile()">View in full file</button>
+    </div>`;
+  $("#drawer").classList.add("open");
+}
+
+function openFile(){
+  const stored = entries.filter(e => e.status !== "Pending review");
+  const raw = "# Skill memory\n\n" + stored.map(e => bodies[e.id]).join("\n\n");
+  const pending = bodies["PAT-0019"].split("\n").map(l => "+ " + l).join("\n");
+  $("#drawer").innerHTML = `
+    <button class="close" onclick="closeDrawer()">×</button>
+    <div class="mono">skill.md · version 42 · 14 KB of 64 KB</div>
+    <h2>Full skill memory file</h2>
+    <p style="color:var(--muted);margin:6px 0 0">This is the file the agent reads at the start of each run. In production it lives in the repo, so developers can also open it there directly.</p>
+    <div class="sec">Version history</div>
+    <pre>v42  Dec 09 13:40  agent    proposed PAT-0019 (pending review)
+v41  Dec 08 17:31  sam.t    deleted PAT-0009 (superseded by PAT-0007)
+v40  Dec 08 09:47  priya.n  approved PAT-0012</pre>
+    <div class="sec">Pending change in v42 (not yet in the file)</div>
+    <pre class="add">${esc(pending)}</pre>
+    <div class="sec">Full file as stored</div>
+    <pre>${esc(raw)}</pre>`;
+  $("#drawer").classList.add("open");
+}
+
+function toast(msg){
+  const t = $("#toast");
+  t.textContent = msg;
+  t.style.display = "block";
+  clearTimeout(window._t);
+  window._t = setTimeout(() => t.style.display="none", 2200);
+}
+
+document.querySelectorAll("nav button").forEach(b => b.addEventListener("click", () => {
+  tab = b.dataset.tab;
+  closeDrawer();
+  render();
+}));
+
+render();
+</script>
+</body>
+</html>
