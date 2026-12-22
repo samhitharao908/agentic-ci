@@ -117,7 +117,15 @@ def fix_argv(argv):
 
 def _child_env():
     env = os.environ.copy()
-    for key in ("GITHUB_TOKEN", "GH_TOKEN", "GROQ_API_KEY"):
+    for key in (
+        "GITHUB_TOKEN",
+        "GH_TOKEN",
+        "GROQ_API_KEY",
+        "GEMINI_API_KEY",
+        "GOOGLE_API_KEY",
+        "HF_TOKEN",
+        "LLM_API_KEY",
+    ):
         env.pop(key, None)
     env["GIT_TERMINAL_PROMPT"] = "0"
     return env
@@ -284,7 +292,15 @@ def _command_allowed(argv):
 def _docker_cli_env():
     """Environment for the docker client. Secrets stay out; the container still gets none of this."""
     env = os.environ.copy()
-    for key in ("GITHUB_TOKEN", "GH_TOKEN", "GROQ_API_KEY"):
+    for key in (
+        "GITHUB_TOKEN",
+        "GH_TOKEN",
+        "GROQ_API_KEY",
+        "GEMINI_API_KEY",
+        "GOOGLE_API_KEY",
+        "HF_TOKEN",
+        "LLM_API_KEY",
+    ):
         env.pop(key, None)
     return env
 
@@ -537,61 +553,145 @@ def verify_diff(clone_url, sha, token, commands, diff_text, timeout=60, runner=N
         shutil.rmtree(work, ignore_errors=True)
 
 
+def _apply_diff(work, diff_text, token=None):
+    if not (diff_text or "").strip():
+        raise SandboxError("No diff to apply.")
+    applied = subprocess.run(
+        ["git", "apply", "--whitespace=nowarn", "-"],
+        cwd=work,
+        input=diff_text if diff_text.endswith("\n") else diff_text + "\n",
+        text=True,
+        capture_output=True,
+        timeout=30,
+    )
+    if applied.returncode != 0:
+        detail = (applied.stderr or "git apply failed").strip()
+        if token:
+            detail = detail.replace(token, "***")
+        raise SandboxError(detail[:300])
+
+
+def _read_changes(work):
+    _git(["add", "-A"], cwd=work, token=None)
+    listed = subprocess.run(
+        ["git", "-c", "credential.helper=", "diff", "--cached", "--name-status", "--"],
+        cwd=work,
+        capture_output=True,
+        text=True,
+        timeout=30,
+    )
+    if listed.returncode != 0:
+        raise SandboxError("Could not list files changed by the diff.")
+    changes = []
+    root = os.path.abspath(work)
+    for line in listed.stdout.splitlines():
+        if not line.strip() or "\t" not in line:
+            continue
+        status, path = line.split("\t", 1)
+        path = path.strip()
+        if status.startswith("R") and "\t" in path:
+            path = path.split("\t")[-1]
+        full = os.path.abspath(os.path.join(work, path))
+        if full != root and not full.startswith(root + os.sep):
+            raise SandboxError("Refusing to read a path outside the checkout.")
+        if status.startswith("D"):
+            changes.append({"path": path, "content": None, "deleted": True, "mode": "100644"})
+            continue
+        try:
+            with open(full, "r", encoding="utf-8") as handle:
+                content = handle.read()
+        except UnicodeDecodeError as exc:
+            raise SandboxError("The diff changed a non-text file: {0}".format(path)) from exc
+        mode = "100755" if os.access(full, os.X_OK) else "100644"
+        changes.append({"path": path, "content": content, "deleted": False, "mode": mode})
+    return changes
+
+
+def _cached_diff(work):
+    _git(["add", "-A"], cwd=work, token=None)
+    listed = subprocess.run(
+        ["git", "-c", "credential.helper=", "diff", "--cached", "--"],
+        cwd=work,
+        capture_output=True,
+        text=True,
+        timeout=30,
+    )
+    if listed.returncode != 0:
+        raise SandboxError("Could not read the sandbox diff.")
+    return listed.stdout or ""
+
+
+def _reset_work(work):
+    _git(["reset", "--hard", "HEAD"], cwd=work, token=None)
+    _git(["clean", "-fd"], cwd=work, token=None)
+
+
 def files_after_diff(clone_url, sha, token, diff_text):
     """Apply a diff in a throwaway checkout and return the changed files."""
     _accepted_clone_url(clone_url)
-    if not (diff_text or "").strip():
-        raise SandboxError("No diff to apply.")
     work = tempfile.mkdtemp(prefix="agentic-ci-")
     try:
         checkout(clone_url, sha, token, work)
-        applied = subprocess.run(
-            ["git", "apply", "--whitespace=nowarn", "-"],
-            cwd=work,
-            input=diff_text if diff_text.endswith("\n") else diff_text + "\n",
-            text=True,
-            capture_output=True,
-            timeout=30,
-        )
-        if applied.returncode != 0:
-            detail = (applied.stderr or "git apply failed").strip()
-            if token:
-                detail = detail.replace(token, "***")
-            raise SandboxError(detail[:300])
-        _git(["add", "-A"], cwd=work, token=None)
-        listed = subprocess.run(
-            ["git", "-c", "credential.helper=", "diff", "--cached", "--name-status", "--"],
-            cwd=work,
-            capture_output=True,
-            text=True,
-            timeout=30,
-        )
-        if listed.returncode != 0:
-            raise SandboxError("Could not list files changed by the diff.")
-        changes = []
-        root = os.path.abspath(work)
-        for line in listed.stdout.splitlines():
-            if not line.strip() or "\t" not in line:
-                continue
-            status, path = line.split("\t", 1)
-            path = path.strip()
-            if status.startswith("R") and "\t" in path:
-                path = path.split("\t")[-1]
-            full = os.path.abspath(os.path.join(work, path))
-            if full != root and not full.startswith(root + os.sep):
-                raise SandboxError("Refusing to read a path outside the checkout.")
-            if status.startswith("D"):
-                changes.append({"path": path, "content": None, "deleted": True, "mode": "100644"})
-                continue
-            try:
-                with open(full, "r", encoding="utf-8") as handle:
-                    content = handle.read()
-            except UnicodeDecodeError as exc:
-                raise SandboxError("The diff changed a non-text file: {0}".format(path)) from exc
-            mode = "100755" if os.access(full, os.X_OK) else "100644"
-            changes.append({"path": path, "content": content, "deleted": False, "mode": mode})
+        _apply_diff(work, diff_text, token)
+        changes = _read_changes(work)
         if not changes:
             raise SandboxError("The diff did not change any files.")
         return changes
     finally:
         shutil.rmtree(work, ignore_errors=True)
+
+
+class SandboxSession:
+    """One checkout. The agent applies diffs and runs allowlisted commands, then the tree is deleted."""
+
+    def __init__(self, clone_url, sha, token, runner=None, timeout=60):
+        self.clone_url = clone_url
+        self.sha = sha
+        self.token = token
+        self.runner = runner or run_in_docker
+        self.timeout = timeout
+        self.work = None
+        self.runs = 0
+
+    def open(self):
+        _accepted_clone_url(self.clone_url)
+        if self.runner is run_in_docker:
+            _ensure_sandbox_image()
+        self.work = tempfile.mkdtemp(prefix="agentic-ci-")
+        checkout(self.clone_url, self.sha, self.token, self.work)
+
+    def close(self):
+        if self.work:
+            shutil.rmtree(self.work, ignore_errors=True)
+            self.work = None
+
+    def reset(self):
+        if not self.work:
+            raise SandboxError("The sandbox session is closed.")
+        _reset_work(self.work)
+
+    def apply_diff(self, diff_text):
+        if not self.work:
+            raise SandboxError("The sandbox session is closed.")
+        self.reset()
+        _apply_diff(self.work, diff_text, self.token)
+
+    def run(self, argv):
+        if not self.work:
+            raise SandboxError("The sandbox session is closed.")
+        if not _command_allowed(argv):
+            raise SandboxError("Refusing to run a command outside the allowlist.")
+        self.runs += 1
+        if self.runs > _MAX_COMMANDS:
+            raise SandboxError("The sandbox allows at most {0} commands.".format(_MAX_COMMANDS))
+        return self.runner(list(argv), self.work, timeout=self.timeout)
+
+    def changes(self):
+        if not self.work:
+            return []
+        return _read_changes(self.work)
+
+    def diff_text(self):
+        if not self.work:
+            return ""
+        return _cached_diff(self.work)

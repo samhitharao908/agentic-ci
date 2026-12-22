@@ -5,9 +5,11 @@ from unittest import mock
 from agentic_ci.github import GitHubError
 from agentic_ci.pipeline import (
     _append_verification,
+    _diff_only_tests,
     _reported_lines,
     extract_diff,
     extract_failure_excerpt,
+    extract_run,
     failing_checks,
     load_failures,
     log_findings,
@@ -302,6 +304,37 @@ class JobLogTest(unittest.TestCase):
         self.assertIn("+++ b/src/embed.py", diff)
         self.assertIn("-    if len(embeddings) != len(chunks):", diff)
         self.assertIn("+    if len(vectors) != len(chunks):", diff)
+
+    def test_extract_diff_accepts_unfenced_new_test_files(self):
+        comment = "\n".join(
+            [
+                "Use case: verify (generate tests, then run them).",
+                "",
+                "--- /dev/null",
+                "+++ b/tests/test_build_index.py",
+                "@@",
+                " import json",
+                "+import pytest",
+                "+",
+                "+def test_build_index_empty_chunks():",
+                "+    assert True",
+                "*** End of File",
+                "--- /dev/null",
+                "+++ b/tests/test_query.py",
+                "@@",
+                "+def test_search_basic():",
+                "+    assert True",
+            ]
+        )
+        diff = extract_diff(comment)
+        self.assertIsNotNone(diff)
+        self.assertIn("+++ b/tests/test_build_index.py", diff)
+        self.assertIn("+++ b/tests/test_query.py", diff)
+        self.assertIn("+import pytest", diff)
+        self.assertIn("+def test_build_index_empty_chunks():", diff)
+        self.assertIn("+def test_search_basic():", diff)
+        self.assertTrue(_diff_only_tests(diff))
+        self.assertIn("@@ -0,0 +", diff)
 
     def test_job_log_is_attached_from_the_actions_url(self):
         runs = {
@@ -817,6 +850,269 @@ class RunTest(unittest.TestCase):
                 run("acme/app", 7, token="gh", llm_token=None, use_llm=True)
         fetch.assert_not_called()
 
+    def test_unknown_use_case_is_rejected(self):
+        with self.assertRaises(ValueError):
+            run("acme/app", 7, token=None, dry_run=True, use_case="review")
+
+
+class VerifyUseCaseTest(unittest.TestCase):
+    def test_only_test_paths_are_accepted(self):
+        tests = "\n".join(
+            [
+                "--- /dev/null",
+                "+++ b/tests/test_embed.py",
+                "@@ -0,0 +1,2 @@",
+                "+def test_ok():",
+                "+    assert True",
+            ]
+        )
+        prod = "\n".join(
+            [
+                "--- a/src/embed.py",
+                "+++ b/src/embed.py",
+                "@@ -1 +1 @@",
+                "-a",
+                "+b",
+            ]
+        )
+        self.assertTrue(_diff_only_tests(tests))
+        self.assertFalse(_diff_only_tests(prod))
+
+    def test_verify_needs_a_model(self):
+        with mock.patch("agentic_ci.pipeline.fetch_pull") as fetch:
+            with self.assertRaises(ValueError):
+                run("acme/app", 7, token="gh", llm_token=None, dry_run=True, use_case="verify")
+        fetch.assert_not_called()
+
+    def test_extract_run_reads_an_allowlisted_command(self):
+        self.assertEqual(
+            extract_run("```run\npython3 -m pytest -q\n```"),
+            ["python3", "-m", "pytest", "-q"],
+        )
+        self.assertIsNone(extract_run("```run\npip install numpy\n```"))
+
+    def test_production_diff_is_discarded(self):
+        draft = "\n".join(
+            [
+                "Here is a refactor.",
+                "```diff",
+                "--- a/src/embed.py",
+                "+++ b/src/embed.py",
+                "@@ -1 +1 @@",
+                "-a",
+                "+b",
+                "```",
+            ]
+        )
+        session = mock.Mock()
+        checks, status = _quiet_checks()
+        with mock.patch("agentic_ci.pipeline.fetch_pull", return_value=PULL), mock.patch(
+            "agentic_ci.pipeline.fetch_files", return_value=FILES
+        ), checks, status, mock.patch(
+            "agentic_ci.pipeline.complete", side_effect=[draft, "```done\nstopped\n"]
+        ), mock.patch("agentic_ci.pipeline.SandboxSession", return_value=session):
+            result = run(
+                "acme/app", 7, token=None, llm_token="gsk", dry_run=True, use_case="verify"
+            )
+        session.apply_diff.assert_not_called()
+        session.reset.assert_called()
+        self.assertEqual(result["use_case"], "verify")
+        self.assertIn("not tests-only", result["body"])
+        self.assertNotIn("Tests PR:", result["body"])
+
+    def test_passing_pytest_would_open_a_tests_pr(self):
+        draft = "\n".join(
+            [
+                "Add a unit test.",
+                "```diff",
+                "--- /dev/null",
+                "+++ b/tests/test_embed.py",
+                "@@ -0,0 +1,2 @@",
+                "+def test_vectors_match_chunks():",
+                "+    assert True",
+                "```",
+                "```run",
+                "python3 -m pytest -q",
+                "```",
+            ]
+        )
+        passed_diff = "\n".join(
+            [
+                "--- /dev/null",
+                "+++ b/tests/test_embed.py",
+                "@@ -0,0 +1,2 @@",
+                "+def test_vectors_match_chunks():",
+                "+    assert True",
+            ]
+        )
+        session = mock.Mock()
+        session.run.return_value = {
+            "argv": ["python3", "-m", "pytest", "-q"],
+            "returncode": 0,
+            "output": "1 passed",
+            "note": "",
+        }
+        session.diff_text.return_value = passed_diff
+        checks, status = _quiet_checks()
+        with mock.patch("agentic_ci.pipeline.fetch_pull", return_value=PULL), mock.patch(
+            "agentic_ci.pipeline.fetch_files", return_value=FILES
+        ), checks, status, mock.patch(
+            "agentic_ci.pipeline.complete", side_effect=[draft, "```done\nok\n"]
+        ), mock.patch("agentic_ci.pipeline.SandboxSession", return_value=session):
+            result = run(
+                "acme/app", 7, token=None, llm_token="gsk", dry_run=True, use_case="verify"
+            )
+        session.apply_diff.assert_called()
+        session.run.assert_called_with(["python3", "-m", "pytest", "-q"])
+        self.assertIn("exit 0", result["body"])
+        self.assertIn("Would open a pull request into `fix-login` with the verified tests.", result["body"])
+        self.assertIn("Use case: verify", result["body"])
+
+    def test_failing_pytest_does_not_open_a_pr(self):
+        draft = "\n".join(
+            [
+                "```diff",
+                "--- /dev/null",
+                "+++ b/test_embed.py",
+                "@@ -0,0 +1,2 @@",
+                "+def test_bad():",
+                "+    assert False",
+                "```",
+                "```run",
+                "python3 -m pytest -q",
+                "```",
+            ]
+        )
+        session = mock.Mock()
+        session.run.return_value = {
+            "argv": ["python3", "-m", "pytest", "-q"],
+            "returncode": 1,
+            "output": "1 failed",
+            "note": "",
+        }
+        session.diff_text.return_value = ""
+        checks, status = _quiet_checks()
+        with mock.patch("agentic_ci.pipeline.fetch_pull", return_value=PULL), mock.patch(
+            "agentic_ci.pipeline.fetch_files", return_value=FILES
+        ), checks, status, mock.patch(
+            "agentic_ci.pipeline.complete", side_effect=[draft, "```done\nfailed\n"]
+        ), mock.patch("agentic_ci.pipeline.SandboxSession", return_value=session), mock.patch(
+            "agentic_ci.pipeline.propose_fix_pr"
+        ) as propose:
+            result = run(
+                "acme/app", 7, token=None, llm_token="gsk", dry_run=True, use_case="verify"
+            )
+        propose.assert_not_called()
+        self.assertIn("exit 1", result["body"])
+        self.assertNotIn("Tests PR:", result["body"])
+        self.assertIn("verification finding", result["body"])
+
+    def test_collection_error_is_repaired_then_would_open_a_pr(self):
+        first = "\n".join(
+            [
+                "```diff",
+                "--- /dev/null",
+                "+++ b/tests/test_embed.py",
+                "@@ -0,0 +1,3 @@",
+                "+import numpy",
+                "+def test_ok():",
+                "+    assert True",
+                "```",
+                "```run",
+                "python3 -m pytest -q",
+                "```",
+            ]
+        )
+        second = "\n".join(
+            [
+                "```diff",
+                "--- /dev/null",
+                "+++ b/tests/test_embed.py",
+                "@@ -0,0 +1,2 @@",
+                "+def test_ok():",
+                "+    assert True",
+                "```",
+                "```run",
+                "python3 -m pytest -q",
+                "```",
+            ]
+        )
+        passed_diff = "\n".join(
+            [
+                "--- /dev/null",
+                "+++ b/tests/test_embed.py",
+                "@@ -0,0 +1,2 @@",
+                "+def test_ok():",
+                "+    assert True",
+            ]
+        )
+        session = mock.Mock()
+        session.run.side_effect = [
+            {
+                "argv": ["python3", "-m", "pytest", "-q"],
+                "returncode": 2,
+                "output": "ModuleNotFoundError: numpy",
+                "note": "",
+            },
+            {
+                "argv": ["python3", "-m", "pytest", "-q"],
+                "returncode": 0,
+                "output": "1 passed",
+                "note": "",
+            },
+        ]
+        session.diff_text.return_value = passed_diff
+        checks, status = _quiet_checks()
+        with mock.patch("agentic_ci.pipeline.fetch_pull", return_value=PULL), mock.patch(
+            "agentic_ci.pipeline.fetch_files", return_value=FILES
+        ), checks, status, mock.patch(
+            "agentic_ci.pipeline.complete", side_effect=[first, second, "```done\nok\n"]
+        ) as complete, mock.patch("agentic_ci.pipeline.SandboxSession", return_value=session):
+            result = run(
+                "acme/app", 7, token=None, llm_token="gsk", dry_run=True, use_case="verify"
+            )
+        self.assertEqual(complete.call_count, 3)
+        self.assertEqual(session.run.call_count, 2)
+        self.assertIn("exit 2", result["body"])
+        self.assertIn("exit 0", result["body"])
+        self.assertIn("Would open a pull request into `fix-login` with the verified tests.", result["body"])
+
+    def test_assertion_failure_is_not_rewritten(self):
+        draft = "\n".join(
+            [
+                "```diff",
+                "--- /dev/null",
+                "+++ b/tests/test_embed.py",
+                "@@ -0,0 +1,2 @@",
+                "+def test_bad():",
+                "+    assert False",
+                "```",
+                "```run",
+                "python3 -m pytest -q",
+                "```",
+            ]
+        )
+        session = mock.Mock()
+        session.run.return_value = {
+            "argv": ["python3", "-m", "pytest", "-q"],
+            "returncode": 1,
+            "output": "1 failed\nassert False",
+            "note": "",
+        }
+        checks, status = _quiet_checks()
+        with mock.patch("agentic_ci.pipeline.fetch_pull", return_value=PULL), mock.patch(
+            "agentic_ci.pipeline.fetch_files", return_value=FILES
+        ), checks, status, mock.patch(
+            "agentic_ci.pipeline.complete", side_effect=[draft, "```done\nfailed\n"]
+        ) as complete, mock.patch("agentic_ci.pipeline.SandboxSession", return_value=session):
+            result = run(
+                "acme/app", 7, token=None, llm_token="gsk", dry_run=True, use_case="verify"
+            )
+        self.assertEqual(session.run.call_count, 1)
+        self.assertIn("Do not rewrite assertions", result["body"])
+        self.assertIn("verification finding", result["body"])
+        self.assertNotIn("Tests PR:", result["body"])
+
 
 class JobLogDownloadTest(unittest.TestCase):
     def test_zip_text_includes_the_step_file(self):
@@ -925,7 +1221,40 @@ class GitHubRequestTest(unittest.TestCase):
         self.assertEqual(pull_payload["base"], "fix-login")
         self.assertTrue(pull_payload["head"].startswith("agentic-ci/pr-7-"))
         self.assertIn("Nothing was merged", pull_payload["body"])
+        self.assertEqual(pull_payload["title"], "agentic-ci: verified fix for #7")
         self.assertNotIn("tok", json.dumps(pull_payload))
+
+    def test_create_fix_pr_can_open_a_tests_pull(self):
+        from agentic_ci.github import create_fix_pr
+
+        def fake_request(method, path, token, payload=None):
+            if method == "GET" and "/git/commits/" in path:
+                return {"sha": "abc123", "tree": {"sha": "tree0"}}
+            if path.endswith("/git/blobs"):
+                return {"sha": "blob1"}
+            if path.endswith("/git/trees"):
+                return {"sha": "tree1"}
+            if path.endswith("/git/commits"):
+                return {"sha": "commit1"}
+            if path.endswith("/git/refs"):
+                return {"ref": payload["ref"]}
+            if path.endswith("/pulls"):
+                return {"html_url": "https://github.com/acme/app/pull/9", "number": 9, "title": payload["title"]}
+            return {}
+
+        with mock.patch("agentic_ci.github._request", side_effect=fake_request):
+            opened = create_fix_pr(
+                "acme",
+                "app",
+                "tok",
+                "abc123def",
+                "fix-login",
+                [{"path": "tests/test_embed.py", "content": "def test_ok():\n    assert True\n", "deleted": False}],
+                7,
+                "--- /dev/null\n+++ b/tests/test_embed.py\n",
+                purpose="tests",
+            )
+        self.assertEqual(opened["title"], "agentic-ci: tests for #7")
 
     def test_error_includes_status(self):
         import io
@@ -969,9 +1298,272 @@ class LLMRequestTest(unittest.TestCase):
         sent = json.loads(opened.call_args.args[0].data.decode("utf-8"))
         self.assertEqual(sent["model"], "openai/gpt-oss-20b")
         self.assertEqual(sent["reasoning_effort"], "low")
+        self.assertNotIn("tools", sent)
         request = opened.call_args.args[0]
         self.assertIn("api.groq.com", request.full_url)
         self.assertEqual(request.get_header("User-agent"), "agentic-ci/0.1.0")
+
+    def test_verify_request_declares_sandbox_tools(self):
+        from agentic_ci.llm import complete
+
+        class Response:
+            def read(self):
+                return json.dumps(
+                    {"choices": [{"message": {"content": "```done\n```"}}]}
+                ).encode("utf-8")
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *args):
+                return False
+
+        with mock.patch("agentic_ci.llm.urllib.request.urlopen", return_value=Response()) as opened:
+            complete("key", [{"role": "user", "content": "hi"}], tools=True)
+        sent = json.loads(opened.call_args.args[0].data.decode("utf-8"))
+        self.assertEqual(sent["tool_choice"], "auto")
+        self.assertTrue(sent["disable_tool_validation"])
+        self.assertEqual(
+            [item["function"]["name"] for item in sent["tools"]],
+            ["apply_patch", "run", "done"],
+        )
+
+    def test_huggingface_request_omits_groq_only_fields(self):
+        from agentic_ci.llm import complete
+
+        class Response:
+            def read(self):
+                return json.dumps(
+                    {"choices": [{"message": {"content": "```done\n```"}}]}
+                ).encode("utf-8")
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *args):
+                return False
+
+        url = "https://router.huggingface.co/v1/chat/completions"
+        with mock.patch("agentic_ci.llm.urllib.request.urlopen", return_value=Response()) as opened:
+            complete(
+                "hf_token",
+                [{"role": "user", "content": "hi"}],
+                model="Qwen/Qwen3-Coder-Next",
+                url=url,
+                tools=True,
+            )
+        sent = json.loads(opened.call_args.args[0].data.decode("utf-8"))
+        self.assertEqual(sent["model"], "Qwen/Qwen3-Coder-Next")
+        self.assertNotIn("reasoning_effort", sent)
+        self.assertNotIn("disable_tool_validation", sent)
+        self.assertEqual(sent["tool_choice"], "auto")
+        self.assertEqual(opened.call_args.args[0].full_url, url)
+
+    def test_gemini_key_selects_flash_lite(self):
+        from agentic_ci.llm import GEMINI_CHAT_URL, GEMINI_DEFAULT_MODEL, resolve_llm
+
+        token, model, url = resolve_llm(
+            {"GEMINI_API_KEY": "AIza-test"}, model="openai/gpt-oss-20b"
+        )
+        self.assertEqual(token, "AIza-test")
+        self.assertEqual(model, GEMINI_DEFAULT_MODEL)
+        self.assertEqual(url, GEMINI_CHAT_URL)
+
+    def test_gemini_keeps_an_explicit_flash_model(self):
+        from agentic_ci.llm import GEMINI_CHAT_URL, resolve_llm
+
+        token, model, url = resolve_llm(
+            {"GEMINI_API_KEY": "AIza-test", "GROQ_API_KEY": "gsk-ignored"},
+            model="gemini-3.8-flash",
+        )
+        self.assertEqual(token, "AIza-test")
+        self.assertEqual(model, "gemini-3.8-flash")
+        self.assertEqual(url, GEMINI_CHAT_URL)
+
+    def test_gemini_request_omits_groq_only_fields(self):
+        from agentic_ci.llm import GEMINI_CHAT_URL, complete
+
+        class Response:
+            def read(self):
+                return json.dumps(
+                    {"choices": [{"message": {"content": "```done\n```"}}]}
+                ).encode("utf-8")
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *args):
+                return False
+
+        with mock.patch("agentic_ci.llm.urllib.request.urlopen", return_value=Response()) as opened:
+            complete(
+                "AIza-test",
+                [{"role": "user", "content": "hi"}],
+                model="gemini-3.5-flash-lite",
+                url=GEMINI_CHAT_URL,
+                tools=True,
+            )
+        sent = json.loads(opened.call_args.args[0].data.decode("utf-8"))
+        self.assertEqual(sent["model"], "gemini-3.5-flash-lite")
+        self.assertEqual(sent["reasoning_effort"], "low")
+        self.assertNotIn("disable_tool_validation", sent)
+        self.assertEqual(sent["tool_choice"], "auto")
+        self.assertEqual(opened.call_args.args[0].full_url, GEMINI_CHAT_URL)
+        self.assertEqual(opened.call_args[1].get("timeout"), 180)
+
+    def test_socket_timeout_becomes_llm_error(self):
+        import socket
+
+        from agentic_ci.llm import LLMError, complete
+
+        with mock.patch("agentic_ci.llm.urllib.request.urlopen", side_effect=socket.timeout("timed out")):
+            with self.assertRaises(LLMError) as caught:
+                complete("key", [{"role": "user", "content": "hi"}])
+        self.assertEqual(caught.exception.status, 408)
+        self.assertIn("Timed out", str(caught.exception))
+
+    def test_native_tool_calls_become_fences(self):
+        from agentic_ci.llm import complete
+
+        class Response:
+            def read(self):
+                return json.dumps(
+                    {
+                        "choices": [
+                            {
+                                "message": {
+                                    "content": "",
+                                    "tool_calls": [
+                                        {
+                                            "id": "call_1",
+                                            "type": "function",
+                                            "function": {
+                                                "name": "apply_patch",
+                                                "arguments": json.dumps(
+                                                    {
+                                                        "patch": "\n".join(
+                                                            [
+                                                                "*** Begin Patch",
+                                                                "*** Add File: tests/test_ok.py",
+                                                                "+def test_ok():",
+                                                                "+    assert True",
+                                                                "*** End Patch",
+                                                            ]
+                                                        )
+                                                    }
+                                                ),
+                                            },
+                                        },
+                                        {
+                                            "id": "call_2",
+                                            "type": "function",
+                                            "function": {
+                                                "name": "run",
+                                                "arguments": json.dumps(
+                                                    {"command": "python3 -m pytest -q"}
+                                                ),
+                                            },
+                                        },
+                                    ],
+                                }
+                            }
+                        ]
+                    }
+                ).encode("utf-8")
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *args):
+                return False
+
+        with mock.patch("agentic_ci.llm.urllib.request.urlopen", return_value=Response()):
+            text = complete("key", [{"role": "user", "content": "hi"}], tools=True)
+        self.assertIn("```diff", text)
+        self.assertIn("+++ b/tests/test_ok.py", text)
+        self.assertIn("+def test_ok():", text)
+        self.assertEqual(extract_run(text), ["python3", "-m", "pytest", "-q"])
+        self.assertIn("tests/test_ok.py", extract_diff(text))
+
+    def test_groq_tool_use_failed_is_recovered_as_a_diff(self):
+        import io
+        import urllib.error
+
+        from agentic_ci.llm import complete
+
+        failed = json.dumps(
+            {
+                "name": "repo_browser.apply_patch",
+                "arguments": {
+                    "patch": "\n".join(
+                        [
+                            "*** Begin Patch",
+                            "*** Add File: tests/test_build_index.py",
+                            "+def test_ok():",
+                            "+    assert True",
+                            "*** End Patch",
+                        ]
+                    )
+                },
+            }
+        )
+        payload = json.dumps(
+            {
+                "error": {
+                    "message": "Tool choice is none, but model called a tool",
+                    "type": "invalid_request_error",
+                    "code": "tool_use_failed",
+                    "failed_generation": failed,
+                }
+            }
+        ).encode("utf-8")
+        error = urllib.error.HTTPError(
+            "https://api.groq.com/openai/v1/chat/completions",
+            400,
+            "Bad Request",
+            hdrs=None,
+            fp=io.BytesIO(payload),
+        )
+        with mock.patch("agentic_ci.llm.urllib.request.urlopen", side_effect=error):
+            text = complete("key", [{"role": "user", "content": "hi"}], tools=True)
+        self.assertIn("```diff", text)
+        self.assertIn("tests/test_build_index.py", text)
+        self.assertIn("+def test_ok():", extract_diff(text))
+
+    def test_truncated_tool_json_update_patch_is_recovered(self):
+        import io
+        import urllib.error
+
+        from agentic_ci.llm import complete, fences_from_failed_generation
+
+        raw = (
+            '{"error":{"message":"Failed to parse tool call arguments as JSON",'
+            '"type":"invalid_request_error","code":"tool_use_failed",'
+            '"failed_generation":"{\\"name\\": \\"apply_patch\\", \\"arguments\\": '
+            '{\\"patch\\":\\"*** Begin Patch\\\\n*** Update File: tests/test_build_index.py'
+            '\\\\n@@\\\\n-importos\\\\n-import json\\\\n-import numpy as np\\\\n'
+            '-import faiss\\\\n-import tempfile\\\\n+import os\\\\n+import json\\\\n'
+            '+import sys\\\\n+import tempfile\\\\n+from types import SimpleNamespace\\\\n'
+            '@@\\\\n-from src.build_index import build_index, loa'
+        )
+        recovered = fences_from_failed_generation(raw)
+        self.assertIsNotNone(recovered)
+        self.assertIn("tests/test_build_index.py", recovered)
+        self.assertIn("+import os", recovered)
+        self.assertIn("+from types import SimpleNamespace", recovered)
+        self.assertIn("-import numpy as np", recovered)
+
+        error = urllib.error.HTTPError(
+            "https://api.groq.com/openai/v1/chat/completions",
+            400,
+            "Bad Request",
+            hdrs=None,
+            fp=io.BytesIO(raw.encode("utf-8")),
+        )
+        with mock.patch("agentic_ci.llm.urllib.request.urlopen", side_effect=error):
+            text = complete("key", [{"role": "user", "content": "hi"}], tools=True)
+        self.assertIn("```diff", text)
+        self.assertIn("+++ b/tests/test_build_index.py", text)
 
 
 if __name__ == "__main__":

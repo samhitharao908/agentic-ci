@@ -1,3 +1,3 @@
-"""Small agentic CI pipeline: re-run a failed check and open a verified fix PR."""
+"""Gated agentic CI harness: heal a failed check, or generate tests and run them."""
 
 __version__ = "0.1.0"

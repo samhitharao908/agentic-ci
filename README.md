@@ -1,6 +1,11 @@
 # agentic-ci
 
-Fourth slice of the self-healing pipeline: **when a pull request's checks fail, re-run the failed command and report whether it still fails.**
+A **gated agentic CI harness** with two use cases. It is not an unsolicited review bot: it only proposes a change after that change has been run in the sandbox, and nothing is merged.
+
+| `--use-case` | What it does |
+|---|---|
+| `heal` (default) | When checks fail, re-run the failed command in Docker. If a verified fix passes, open a new PR. |
+| `verify` | The model drives a sandbox session itself: `apply_patch` / ```diff of tests and `run` / ```run (`python3 -m pytest -q`, `ruff`, …). Native gpt-oss tool calls are converted to those fences (Groq 400 `tool_use_failed` is recovered). The harness executes allowlisted commands in Docker and feeds stdout back. A tests PR opens only if a command exits 0. Production files are refused. Assertion failures are findings, not rewritten. |
 
 Nothing merges, and there is no `skill.md` yet. The comment still quotes the failed job log. It then checks that commit out in a temporary directory, re-runs the failed command in an ephemeral container, and records the exit code. Exit 0 means that command passed in the sandbox. Any other exit means the failure reproduced and the code is not correct. The container and the temporary directory are deleted. When a verified diff passes in the sandbox, a **new** pull request is opened onto the original branch. The original branch is not updated directly. Nothing is merged. Pass `--no-pr` to keep the comment only.
 
@@ -13,6 +18,9 @@ A fine-grained token that can post comments still needs **Checks: Read** and **C
 ```bash
 export GITHUB_TOKEN=github_pat_...   # required only when posting
 export GROQ_API_KEY=gsk_...          # optional; turns on the model
+# or: export GEMINI_API_KEY=...       # Google AI Studio (Flash-Lite by default)
+# or: export HF_TOKEN=hf_...          # Hugging Face Inference Providers
+# or: export LLM_API_KEY=sk-or-...    # any OpenAI-compatible host
 
 # Build the sandbox once. Commands are not run on the host.
 docker build -t agentic-ci-sandbox:local sandbox
@@ -31,11 +39,35 @@ python3 -m agentic_ci --repo owner/name --pr 12 --dry-run --no-llm --no-execute
 
 # Comment on the original PR, but do not open a fix PR.
 python3 -m agentic_ci --repo owner/name --pr 12 --no-pr
+
+# Generate tests from the diff, run pytest in the sandbox, print the verdict.
+python3 -m agentic_ci --repo owner/name --pr 12 --use-case verify --dry-run --llm
 ```
 
-Create the Groq key at [console.groq.com/keys](https://console.groq.com/keys) while the account is on the Free plan. If `GROQ_API_KEY` is set and you pass neither flag, the model writes the comment. If it is unset, the plain summary is used.
+A model key in `GEMINI_API_KEY`, `GROQ_API_KEY`, `HF_TOKEN`, or `LLM_API_KEY` turns the model on (or pass `--llm`). If none is set, the plain summary is used.
 
-The default model is `openai/gpt-oss-20b`. Override it with `--model` or `LLM_MODEL`. When you have a paid provider, set `LLM_BASE_URL` to that provider's chat-completions URL and put its key in `GROQ_API_KEY`.
+`GEMINI_API_KEY` (from [aistudio.google.com](https://aistudio.google.com/)) uses Google's OpenAI-compatible endpoint and defaults to `gemini-3.5-flash-lite` (more generous free-tier rate limits). Stronger Flash models are tighter:
+
+```bash
+export GEMINI_API_KEY=...
+python3 -m agentic_ci --repo owner/name --pr 12 --use-case verify --dry-run --llm
+# or: --model gemini-3.8-flash
+```
+
+Free-tier Gemini prompts can be used to improve Google's products. Do not send secrets.
+
+The Groq default model is `openai/gpt-oss-20b`. Override any provider with `--model` or `LLM_MODEL`. Point `LLM_BASE_URL` at any OpenAI-compatible chat-completions URL.
+
+Hugging Face Inference Providers (`https://router.huggingface.co/v1/chat/completions`) uses `HF_TOKEN` with **Make calls to Inference Providers**. A free Hub account has **no** included inference credits; you buy credits or use PRO.
+
+OpenRouter `:free` models are a no-credit hosted option (50 requests/day):
+
+```bash
+export LLM_BASE_URL=https://openrouter.ai/api/v1/chat/completions
+export LLM_API_KEY=sk-or-...
+python3 -m agentic_ci --repo owner/name --pr 12 --use-case verify --dry-run --llm \
+  --model openrouter/free
+```
 
 ## Tests
 

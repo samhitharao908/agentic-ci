@@ -167,7 +167,9 @@ def post_comment(owner, repo, number, token, body):
     return _request("POST", path, token, {"body": body})
 
 
-def create_fix_pr(owner, repo, token, head_sha, base_branch, changes, number, diff_text):
+def create_fix_pr(
+    owner, repo, token, head_sha, base_branch, changes, number, diff_text, purpose="fix"
+):
     """Commit verified file changes on a new branch and open a pull request into base_branch.
 
     The original branch is not updated. The pull request is not merged.
@@ -226,7 +228,14 @@ def create_fix_pr(owner, repo, token, head_sha, base_branch, changes, number, di
     if not new_tree_sha:
         raise GitHubError(500, "GitHub did not return a tree sha.")
 
-    message = "fix: verified sandbox change for #{0}".format(number)
+    if purpose == "tests":
+        message = "test: sandbox-verified tests for #{0}".format(number)
+        title = "agentic-ci: tests for #{0}".format(number)
+        kind = "tests"
+    else:
+        message = "fix: verified sandbox change for #{0}".format(number)
+        title = "agentic-ci: verified fix for #{0}".format(number)
+        kind = "fix"
     new_commit = _request(
         "POST",
         "/repos/{0}/{1}/git/commits".format(owner, repo),
@@ -249,16 +258,16 @@ def create_fix_pr(owner, repo, token, head_sha, base_branch, changes, number, di
     if len(excerpt) > 4000:
         excerpt = excerpt[:4000] + "\n..."
     body = (
-        "Verified in the sandbox against `{0}`.\n\n"
-        "Merge this into `{1}` to update #{2}. Nothing was merged.\n\n"
-        "```diff\n{3}\n```\n"
-    ).format(head_sha, base_branch, number, excerpt)
+        "Verified {0} in the sandbox against `{1}`.\n\n"
+        "Merge this into `{2}` to update #{3}. Nothing was merged.\n\n"
+        "```diff\n{4}\n```\n"
+    ).format(kind, head_sha, base_branch, number, excerpt)
     return _request(
         "POST",
         "/repos/{0}/{1}/pulls".format(owner, repo),
         token,
         {
-            "title": "agentic-ci: verified fix for #{0}".format(number),
+            "title": title,
             "head": branch,
             "base": base_branch,
             "body": body,

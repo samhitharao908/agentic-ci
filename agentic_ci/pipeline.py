@@ -1,9 +1,11 @@
-"""Read one pull request. When its checks fail, re-run the command and report the verdict."""
+"""Gated harness: heal a failed check, or generate tests from a diff and run them."""
 
 import re
 
 from agentic_ci.sandbox import (
     SandboxError,
+    SandboxSession,
+    _safe_argv,
     commands_from_log,
     files_after_diff,
     reproduce,
@@ -39,9 +41,44 @@ _RULE = re.compile(r"\b[A-Z]{1,4}\d{3}\b")
 _PY_PATH = re.compile(r"((?:[\w.-]+/)*[\w.-]+\.py):(\d+)")
 _DIFF_FENCE = re.compile(r"```(?:diff)?\s*\n(.*?)```", re.DOTALL)
 _HUNK = re.compile(r"(^@@[^\n]*\n(?:[ +\-\\].*\n?)*)", re.MULTILINE)
+_PLUSPLUS_PATH = re.compile(
+    r"^\+\+\+[ \t]+(?:b/)?((?:[\w.-]+/)*[\w.-]+\.py)\s*$", re.MULTILINE
+)
 _ENV_ASSIGN = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*=")
 _ENV_LABEL = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*:\s")
 _ARROW_PATH = re.compile(r"-->\s*((?:[\w.-]+/)*[\w.-]+\.py):(\d+)")
+_TEST_FILE = re.compile(
+    r"(^|/)(tests?/.*\.py|test_[^/]+\.py|[^/]+_test\.py)$",
+    re.IGNORECASE,
+)
+USE_CASES = ("heal", "verify")
+_VERIFY_COMMANDS = [["python3", "-m", "pytest", "-q"]]
+_VERIFY_REPAIRS = 2
+_AGENT_STEPS = 8
+_RUN_FENCE = re.compile(r"```run\s*\n(.*?)```", re.DOTALL | re.IGNORECASE)
+_DONE_FENCE = re.compile(r"```done\b", re.IGNORECASE)
+_VERIFY_AGENT_SYSTEM = (
+    "You are a gated verification agent. You operate a sandbox yourself. "
+    "You are not a code reviewer. Do not comment on style or refactor production code. "
+    "Call only apply_patch, run, and done. Do not call repo_browser or any other function. "
+    "If apply_patch arguments fail to parse, write a ```diff fence instead. "
+    "You may also write these fences instead of calling tools.\n"
+    "1. apply_patch / ```diff: tests only (tests/test_*.py, test_*.py, or *_test.py). "
+    "New files: --- /dev/null, +++ b/tests/test_name.py, @@ -0,0 +1,N @@, every line starts with +.\n"
+    "2. run / ```run: one allowlisted command, usually python3 -m pytest -q. "
+    "Allowed: ruff, pytest, python/python3 -m pytest|unittest|compileall|ruff. No shell, no pip, no network.\n"
+    "3. done / ```done after pytest has been run.\n"
+    "Use pytest and the standard library only. Do not import numpy or faiss. "
+    "After a diff is applied you must run a command. "
+    "If pytest exits 2 (import/syntax), fix the test files and run again. "
+    "If pytest exits 1 (assertions), do not rewrite tests to pass. Use done. "
+    "Do not modify production source files."
+)
+_COLLECTION_HINT = re.compile(
+    r"ImportError|ModuleNotFoundError|SyntaxError|IndentationError|"
+    r"ERROR collecting|no tests ran|UsageError|collected 0 item",
+    re.IGNORECASE,
+)
 
 
 def parse_repo(spec):
@@ -599,6 +636,9 @@ def model_comment(pull, files, token, model, failures=None, checks_note=None, re
 
 def _path_from_text(text):
     """Prefer the last path in the window, which sits closest to the hunk."""
+    plus = list(_PLUSPLUS_PATH.finditer(text or ""))
+    if plus:
+        return plus[-1].group(1), None
     arrows = list(_ARROW_PATH.finditer(text or ""))
     if arrows:
         match = arrows[-1]
@@ -608,6 +648,106 @@ def _path_from_text(text):
         match = paths[-1]
         return match.group(1), int(match.group(2))
     return None, None
+
+
+def _clean_diff_path(path):
+    path = (path or "").strip().strip('"')
+    if path.startswith("a/") or path.startswith("b/"):
+        path = path[2:]
+    return path
+
+
+def _hunk_lines(body, new_file):
+    """Normalize one @@ body. New files become +lines so git apply can create them."""
+    rows = []
+    for row in (body or "").splitlines():
+        if row.startswith("@@"):
+            continue
+        if row.strip().startswith("*** End of File"):
+            break
+        if row.startswith("\\"):
+            continue
+        if new_file:
+            if row.startswith("+"):
+                rows.append(row)
+            elif row.startswith("-"):
+                continue
+            elif row.startswith(" "):
+                rows.append("+" + row[1:])
+            elif row.strip() == "":
+                rows.append("+")
+            else:
+                rows.append("+" + row)
+            continue
+        if row.startswith("+") or row.startswith("-") or row.startswith(" "):
+            rows.append(row)
+        elif row.strip() == "":
+            rows.append(" ")
+        else:
+            rows.append(" " + row)
+    return rows
+
+
+def _normalize_file_patch(old, new, body):
+    old = _clean_diff_path(old)
+    new = _clean_diff_path(new)
+    path = new if new != "/dev/null" else old
+    if not path or path == "/dev/null":
+        return None
+    new_file = old == "/dev/null"
+    rows = _hunk_lines(body, new_file)
+    if not rows:
+        return None
+    if new_file:
+        header = "@@ -0,0 +1,{0} @@".format(len(rows))
+        return (
+            "diff --git a/{0} b/{0}\n"
+            "new file mode 100644\n"
+            "--- /dev/null\n"
+            "+++ b/{0}\n"
+            "{1}\n"
+            "{2}\n"
+        ).format(path, header, "\n".join(rows))
+    old_n = sum(1 for row in rows if row.startswith(" ") or row.startswith("-"))
+    new_n = sum(1 for row in rows if row.startswith(" ") or row.startswith("+"))
+    header = "@@ -1,{0} +1,{1} @@".format(old_n or 1, new_n or 1)
+    return "--- a/{0}\n+++ b/{0}\n{1}\n{2}\n".format(path, header, "\n".join(rows))
+
+
+def _file_patches(text):
+    """Pull --- / +++ file headers out of a comment, fenced or not."""
+    lines = (text or "").splitlines()
+    patches = []
+    index = 0
+    while index < len(lines):
+        line = lines[index]
+        if line.strip().startswith("```"):
+            index += 1
+            continue
+        if line.startswith("--- ") and index + 1 < len(lines) and lines[index + 1].startswith("+++ "):
+            old = line[4:].strip()
+            new = lines[index + 1][4:].strip()
+            index += 2
+            body = []
+            if index < len(lines) and lines[index].startswith("@@"):
+                index += 1
+            while index < len(lines):
+                nxt = lines[index]
+                if nxt.startswith("--- ") and index + 1 < len(lines) and lines[index + 1].startswith("+++ "):
+                    break
+                if nxt.strip().startswith("```"):
+                    break
+                if nxt.strip().startswith("*** End of File"):
+                    index += 1
+                    break
+                body.append(nxt)
+                index += 1
+            chunk = _normalize_file_patch(old, new, "\n".join(body))
+            if chunk:
+                patches.append(chunk)
+            continue
+        index += 1
+    return patches
 
 
 def _as_unified_diff(raw, whole):
@@ -658,9 +798,20 @@ def _as_unified_diff(raw, whole):
     return "--- a/{0}\n+++ b/{0}\n{1}\n{2}\n".format(path, header, "\n".join(body))
 
 
+def extract_run(text):
+    """Allowlisted argv from a ```run fence, or None."""
+    match = _RUN_FENCE.search(text or "")
+    if not match:
+        return None
+    return _safe_argv(match.group(1).strip())
+
+
 def extract_diff(text):
     """Return one unified diff from a model comment, or None."""
     text = text or ""
+    parts = _file_patches(text)
+    if parts:
+        return "".join(parts)
     candidates = [match.group(1).strip("\n") for match in _DIFF_FENCE.finditer(text)]
     candidates.extend(match.group(1).strip("\n") for match in _HUNK.finditer(text))
     found = None
@@ -680,11 +831,13 @@ def _needs_model_fix(reproduction):
     return False
 
 
-def _append_verification(body, verdict):
+def _append_verification(body, verdict, heading="Fix check"):
     if not verdict.get("applied"):
-        extra = "Fix check:\n\n- The diff was not applied. {0}".format(verdict.get("note") or "")
+        extra = "{0}:\n\n- The diff was not applied. {1}".format(
+            heading, verdict.get("note") or ""
+        )
     else:
-        lines = ["Fix check:", ""]
+        lines = [heading + ":", ""]
         if not verdict.get("results"):
             lines.append(
                 "- The sandbox did not finish the re-run. {0}".format(verdict.get("note") or "")
@@ -711,7 +864,12 @@ def _append_verification(body, verdict):
                 )
         if passed and verdict.get("results"):
             lines.append("")
-            lines.append("The diff clears the failed command. It was not pushed.")
+            if heading == "Test run":
+                lines.append(
+                    "The tests passed in the sandbox. They were not pushed to the original branch."
+                )
+            else:
+                lines.append("The diff clears the failed command. It was not pushed.")
         extra = "\n".join(lines)
     return body.rstrip() + "\n\n" + extra + "\n"
 
@@ -733,7 +891,7 @@ def _verified_diff(reproduction, model_diff, verdict):
     return None, None
 
 
-def propose_fix_pr(owner, repo, token, pull, number, diff_text, sha):
+def propose_fix_pr(owner, repo, token, pull, number, diff_text, sha, purpose="fix"):
     """Open a new pull request with a verified diff. Does not merge."""
     head = pull.get("head") or {}
     base_branch = head.get("ref") or ""
@@ -753,7 +911,15 @@ def propose_fix_pr(owner, repo, token, pull, number, diff_text, sha):
     try:
         changes = files_after_diff(clone_url, sha, token, diff_text)
         opened = create_fix_pr(
-            owner, repo, token, sha, base_branch, changes, number, diff_text
+            owner,
+            repo,
+            token,
+            sha,
+            base_branch,
+            changes,
+            number,
+            diff_text,
+            purpose=purpose,
         )
     except SandboxError as exc:
         return {"url": None, "note": str(exc)}
@@ -777,13 +943,15 @@ def propose_fix_pr(owner, repo, token, pull, number, diff_text, sha):
     }
 
 
-def _append_fix_pr(body, proposal, dry_run, base_branch):
-    lines = ["Fix PR:", ""]
+def _append_fix_pr(body, proposal, dry_run, base_branch, purpose="fix"):
+    heading = "Tests PR" if purpose == "tests" else "Fix PR"
+    kind = "tests" if purpose == "tests" else "diff"
+    lines = [heading + ":", ""]
     if dry_run:
         target = base_branch or "the original branch"
         lines.append(
-            "- Would open a pull request into `{0}` with the verified diff. "
-            "Nothing was opened (dry run).".format(target)
+            "- Would open a pull request into `{0}` with the verified {1}. "
+            "Nothing was opened (dry run).".format(target, kind)
         )
     elif proposal.get("url"):
         target = base_branch or "the original branch"
@@ -797,6 +965,65 @@ def _append_fix_pr(body, proposal, dry_run, base_branch):
     return body.rstrip() + "\n\n" + "\n".join(lines) + "\n"
 
 
+def _diff_paths(diff):
+    paths = []
+    for line in (diff or "").splitlines():
+        if not line.startswith("+++ "):
+            continue
+        path = line[4:].strip()
+        if path.startswith("b/"):
+            path = path[2:]
+        if path and path != "/dev/null":
+            paths.append(path.replace("\\", "/"))
+    return paths
+
+
+def _diff_only_tests(diff):
+    """True when every changed path looks like a test file."""
+    paths = _diff_paths(diff)
+    if not paths:
+        return False
+    return all(_TEST_FILE.search(path) for path in paths)
+
+
+def _posted_result(source, body, url, dry_run, reproduced, use_case):
+    return {
+        "source": source,
+        "body": body,
+        "url": url,
+        "dry_run": dry_run,
+        "reproduced": reproduced,
+        "use_case": use_case,
+    }
+
+
+def _maybe_open_pr(
+    body, pull, owner, name, number, token, sha, verified_diff, dry_run, open_pr, purpose="fix"
+):
+    if not verified_diff or not open_pr:
+        return body
+    head_ref = ((pull.get("head") or {}).get("ref")) or ""
+    if dry_run:
+        return _append_fix_pr(body, {}, True, head_ref, purpose=purpose)
+    if not token:
+        return _append_fix_pr(
+            body, {"note": "A fix PR needs GITHUB_TOKEN."}, False, head_ref, purpose=purpose
+        )
+    proposal = propose_fix_pr(
+        owner, name, token, pull, number, verified_diff, sha, purpose=purpose
+    )
+    return _append_fix_pr(body, proposal, False, head_ref, purpose=purpose)
+
+
+def _finish(owner, name, number, token, body, source, dry_run, reproduced, use_case):
+    if dry_run:
+        return _posted_result(source, body, None, True, reproduced, use_case)
+    if not token:
+        raise ValueError("Posting a comment needs GITHUB_TOKEN. Re-run with --dry-run to print it.")
+    posted = post_comment(owner, name, number, token, body)
+    return _posted_result(source, body, posted.get("html_url"), False, reproduced, use_case)
+
+
 def run(
     repo,
     number,
@@ -808,18 +1035,52 @@ def run(
     chat_url=None,
     execute=True,
     open_pr=True,
+    use_case="heal",
 ):
-    """Read the pull request and either print or post one comment.
+    """Dispatch one gated use case: heal a failure, or generate and run tests.
 
     use_llm: True forces a model call, False skips it, None uses the model only
     when llm_token is set.
     """
+    use_case = (use_case or "heal").strip().lower()
+    if use_case not in USE_CASES:
+        raise ValueError("use_case must be heal or verify, got {0!r}".format(use_case))
+    kwargs = dict(
+        repo=repo,
+        number=number,
+        token=token,
+        llm_token=llm_token,
+        model=model,
+        use_llm=use_llm,
+        dry_run=dry_run,
+        chat_url=chat_url,
+        execute=execute,
+        open_pr=open_pr,
+    )
+    if use_case == "verify":
+        return _run_verify(**kwargs)
+    return _run_heal(**kwargs)
+
+
+def _run_heal(
+    repo,
+    number,
+    token,
+    llm_token=None,
+    model=DEFAULT_MODEL,
+    use_llm=None,
+    dry_run=False,
+    chat_url=None,
+    execute=True,
+    open_pr=True,
+):
+    """When checks fail, re-run the command and propose a verified fix."""
     owner, name = parse_repo(repo)
     if use_llm is None:
         use_llm = bool(llm_token)
     if use_llm and not llm_token:
         raise ValueError(
-            "A model comment needs GROQ_API_KEY from a free Groq account. "
+            "A model comment needs GEMINI_API_KEY, GROQ_API_KEY, HF_TOKEN, or LLM_API_KEY. "
             "Pass --no-llm to post the plain summary."
         )
 
@@ -861,36 +1122,322 @@ def run(
             body = body.rstrip() + "\n\nFix check:\n\n- The diff was not re-run because the checkout failed.\n"
 
     verified_diff, _origin = _verified_diff(reproduction, model_diff, verdict)
-    if verified_diff and open_pr:
-        head_ref = ((pull.get("head") or {}).get("ref")) or ""
-        if dry_run:
-            body = _append_fix_pr(body, {}, True, head_ref)
-        elif not token:
-            body = _append_fix_pr(
-                body, {"note": "A fix PR needs GITHUB_TOKEN."}, False, head_ref
+    body = _maybe_open_pr(
+        body, pull, owner, name, number, token, sha, verified_diff, dry_run, open_pr, purpose="fix"
+    )
+    return _finish(
+        owner, name, number, token, body, source, dry_run, reproduction is not None, "heal"
+    )
+
+
+def verify_comment(pull, files, token, model, failures=None, checks_note=None, url=None):
+    """Ask the model for test files only. This is not a code review."""
+    title = pull.get("title") or ""
+    author = (pull.get("user") or {}).get("login") or "unknown"
+    description = (pull.get("body") or "").strip()[:2000]
+    chunks = []
+    for item in files:
+        header = "{0} ({1}, +{2}/-{3})".format(
+            item["filename"], item["status"], item["additions"], item["deletions"]
+        )
+        if item["patch"]:
+            chunks.append(header + "\n" + item["patch"])
+        else:
+            chunks.append(header)
+    system = (
+        "You generate tests for a pull request. You are not a code reviewer. "
+        "Do not comment on style, naming, architecture, or suggest production refactors. "
+        "Write one fenced ```diff that only adds pytest files "
+        "(tests/test_*.py, test_*.py, or *_test.py). "
+        "Each file starts with --- /dev/null and +++ b/tests/test_name.py, then "
+        "@@ -0,0 +1,N @@. Every new line must start with +. "
+        "Cover unit tests for changed functions, and a regression if the diff or log shows a bug. "
+        "Use pytest and the standard library only. Do not import numpy, faiss, "
+        "or any package that is not the standard library. Mock those if the code uses them. "
+        "Do not require network. Do not modify production source files."
+    )
+    prompt = (
+        "Generate tests for this pull request. Output one ```diff of test files only.\n\n"
+        "Title: {0}\nAuthor: {1}\nDescription:\n{2}\n\nDiff excerpts:\n{3}"
+    ).format(
+        title,
+        author,
+        description or "(none)",
+        "\n\n".join(chunks) or "(none)",
+    )
+    if failures:
+        prompt += "\n\nOptional failure context (use for a regression test, not a review):\n{0}".format(
+            _failure_block(failures, checks_note)
+        )
+    text = complete(
+        token,
+        [
+            {"role": "system", "content": system},
+            {"role": "user", "content": prompt},
+        ],
+        model=model,
+        max_tokens=900,
+        url=url,
+    )
+    footer = (
+        "_Use case `verify`. Tests run in the sandbox before they are proposed. "
+        "The original branch was not updated._"
+    )
+    parts = ["### agentic-ci", "", "_Use case: verify (generate tests, then run them)._", ""]
+    parts.extend([text, "", footer])
+    return "\n".join(parts)
+
+
+def _pytest_needs_repair(verdict):
+    """True when tests did not collect or apply, not when an assertion failed."""
+    if not (verdict or {}).get("applied"):
+        return True
+    if _verdict_passed(verdict):
+        return False
+    for item in verdict.get("results") or []:
+        code = item.get("returncode")
+        out = item.get("output") or ""
+        if code == 2 or code is None:
+            return True
+        if code != 0 and _COLLECTION_HINT.search(out):
+            return True
+    return False
+
+
+def _result_output(verdict):
+    chunks = []
+    if (verdict or {}).get("note"):
+        chunks.append(verdict["note"])
+    for item in (verdict or {}).get("results") or []:
+        if item.get("output"):
+            chunks.append(item["output"])
+        if item.get("note"):
+            chunks.append(item["note"])
+    text = "\n".join(chunks).strip()
+    if len(text) > 2000:
+        return text[-2000:]
+    return text
+
+
+def verify_user_prompt(pull, files, failures=None, checks_note=None):
+    title = pull.get("title") or ""
+    author = (pull.get("user") or {}).get("login") or "unknown"
+    description = (pull.get("body") or "").strip()[:2000]
+    chunks = []
+    for item in files:
+        header = "{0} ({1}, +{2}/-{3})".format(
+            item["filename"], item["status"], item["additions"], item["deletions"]
+        )
+        if item["patch"]:
+            chunks.append(header + "\n" + item["patch"])
+        else:
+            chunks.append(header)
+    prompt = (
+        "Generate tests for this pull request, apply them with a ```diff, "
+        "then run them yourself with a ```run fence.\n\n"
+        "Title: {0}\nAuthor: {1}\nDescription:\n{2}\n\nDiff excerpts:\n{3}"
+    ).format(
+        title,
+        author,
+        description or "(none)",
+        "\n\n".join(chunks) or "(none)",
+    )
+    if failures:
+        prompt += "\n\nOptional failure context (regression test, not a review):\n{0}".format(
+            _failure_block(failures, checks_note)
+        )
+    return prompt
+
+
+def drive_verify_agent(session, llm_token, model, user_prompt, url=None):
+    """Let the model apply diffs and run allowlisted commands in one sandbox session."""
+    messages = [
+        {"role": "system", "content": _VERIFY_AGENT_SYSTEM},
+        {"role": "user", "content": user_prompt},
+    ]
+    transcript = []
+    last_passed = False
+    assertion_failed = False
+    for step in range(_AGENT_STEPS):
+        reply = complete(
+            llm_token, messages, model=model, max_tokens=900, url=url, tools=True
+        )
+        transcript.append("### Agent step {0}\n\n{1}".format(step + 1, reply))
+        messages.append({"role": "assistant", "content": reply})
+        notes = []
+        diff = extract_diff(reply)
+        argv = extract_run(reply)
+        raw_run = _RUN_FENCE.search(reply or "") is not None
+        if assertion_failed and diff:
+            notes.append("Ignored a new diff. pytest already ran and failed (exit 1).")
+            diff = None
+        if diff:
+            if not _diff_only_tests(diff):
+                session.reset()
+                notes.append("Refused: the diff is not tests-only. Worktree reset.")
+            else:
+                try:
+                    session.apply_diff(diff)
+                    notes.append("Applied the test diff in the sandbox.")
+                except SandboxError as exc:
+                    notes.append("git apply failed: {0}".format(exc))
+        if raw_run and argv is None:
+            notes.append("Refused: that command is not allowlisted.")
+        elif argv:
+            try:
+                result = session.run(argv)
+            except SandboxError as exc:
+                result = None
+                notes.append("Command not run: {0}".format(exc))
+            if result:
+                code = result.get("returncode")
+                output = (result.get("output") or "")[-1500:]
+                notes.append("`{0}` exit {1}\n{2}".format(" ".join(argv), code, output))
+                last_passed = code == 0
+                fake = {"applied": True, "results": [result]}
+                if code == 1 and not _pytest_needs_repair(fake):
+                    assertion_failed = True
+                    last_passed = False
+                    notes.append(
+                        "Tests ran and failed. Do not rewrite assertions. Use ```done```."
+                    )
+        done = _DONE_FENCE.search(reply or "") is not None
+        if notes:
+            observation = "Sandbox:\n" + "\n\n".join(notes)
+            transcript.append(observation)
+            messages.append({"role": "user", "content": observation})
+        elif done:
+            break
+        elif diff and not argv:
+            messages.append(
+                {
+                    "role": "user",
+                    "content": (
+                        "The diff was applied. Run an allowlisted command:\n"
+                        "```run\npython3 -m pytest -q\n```"
+                    ),
+                }
             )
         else:
-            proposal = propose_fix_pr(
-                owner, name, token, pull, number, verified_diff, sha
+            messages.append(
+                {
+                    "role": "user",
+                    "content": "No tool used. Write a ```diff of tests and/or a ```run command, or ```done```.",
+                }
             )
-            body = _append_fix_pr(body, proposal, False, head_ref)
-
-    if dry_run:
-        return {
-            "source": source,
-            "body": body,
-            "url": None,
-            "dry_run": True,
-            "reproduced": reproduction is not None,
-        }
-
-    if not token:
-        raise ValueError("Posting a comment needs GITHUB_TOKEN. Re-run with --dry-run to print it.")
-    posted = post_comment(owner, name, number, token, body)
+        if done:
+            break
     return {
-        "source": source,
-        "body": body,
-        "url": posted.get("html_url"),
-        "dry_run": False,
-        "reproduced": reproduction is not None,
+        "transcript": "\n\n".join(transcript),
+        "passed": last_passed,
+        "assertion_failed": assertion_failed,
     }
+
+
+def _run_verify(
+    repo,
+    number,
+    token,
+    llm_token=None,
+    model=DEFAULT_MODEL,
+    use_llm=None,
+    dry_run=False,
+    chat_url=None,
+    execute=True,
+    open_pr=True,
+):
+    """Generate tests from the PR diff, run them in the sandbox, propose them only if they pass."""
+    owner, name = parse_repo(repo)
+    if use_llm is None:
+        use_llm = bool(llm_token)
+    if not use_llm or not llm_token:
+        raise ValueError(
+            "Verification needs GEMINI_API_KEY, GROQ_API_KEY, HF_TOKEN, or LLM_API_KEY so the agent can generate tests. "
+            "Pass --llm, or use --use-case heal for the failure path."
+        )
+
+    pull = fetch_pull(owner, name, number, token)
+    files = summarize_files(fetch_files(owner, name, number, token))
+    sha = ((pull.get("head") or {}).get("sha")) or ""
+    failures, checks_note = load_failures(owner, name, sha, token)
+    source = "llm"
+    header = "\n".join(
+        [
+            "### agentic-ci",
+            "",
+            "_Use case: verify (the agent writes tests and runs them in the sandbox)._",
+            "",
+        ]
+    )
+    footer = (
+        "\n\n_Use case `verify`. The agent ran allowlisted commands in the sandbox. "
+        "The original branch was not updated._\n"
+    )
+
+    if not execute:
+        body = verify_comment(
+            pull,
+            files,
+            llm_token,
+            model,
+            failures=failures,
+            checks_note=checks_note,
+            url=chat_url,
+        )
+        body = body.rstrip() + (
+            "\n\nTest run:\n\n- Generated tests were not run (--no-execute). Nothing was applied.\n"
+        )
+        return _finish(owner, name, number, token, body, source, dry_run, False, "verify")
+
+    clone_url, head_sha = _clone_target(pull, owner, name)
+    session = SandboxSession(clone_url, head_sha, token)
+    ran = True
+    verified = None
+    try:
+        session.open()
+        driven = drive_verify_agent(
+            session,
+            llm_token,
+            model,
+            verify_user_prompt(pull, files, failures, checks_note),
+            url=chat_url,
+        )
+        body = header + driven["transcript"] + footer
+        if driven.get("assertion_failed"):
+            body = body.rstrip() + (
+                "\n\n- pytest ran and failed. That is a verification finding on the "
+                "pull request, not a broken test file. Tests were not rewritten to pass.\n"
+            )
+        if driven.get("passed"):
+            diff_text = session.diff_text()
+            if diff_text and _diff_only_tests(diff_text):
+                verified = diff_text
+            elif diff_text:
+                body = body.rstrip() + (
+                    "\n\n- The sandbox changed files that are not tests. A PR was not opened.\n"
+                )
+            else:
+                body = body.rstrip() + (
+                    "\n\n- pytest passed but the sandbox had no test diff. A PR was not opened.\n"
+                )
+        else:
+            body = body.rstrip() + (
+                "\n\n- The agent did not get a passing sandbox run. A PR was not opened.\n"
+            )
+    finally:
+        session.close()
+
+    body = _maybe_open_pr(
+        body,
+        pull,
+        owner,
+        name,
+        number,
+        token,
+        sha,
+        verified,
+        dry_run,
+        open_pr,
+        purpose="tests",
+    )
+    return _finish(owner, name, number, token, body, source, dry_run, ran, "verify")

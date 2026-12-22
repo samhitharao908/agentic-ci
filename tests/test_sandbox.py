@@ -11,6 +11,7 @@ from unittest import mock
 from agentic_ci.sandbox import (
     SANDBOX_IMAGE,
     SandboxError,
+    SandboxSession,
     checkout,
     commands_from_log,
     docker_argv,
@@ -207,6 +208,31 @@ class ReproduceTest(unittest.TestCase):
         self.assertFalse(changes[0]["deleted"])
         self.assertIn("def f():", changes[0]["content"])
         self.assertIn("return 1", changes[0]["content"])
+
+    def test_session_applies_a_diff_and_runs_on_the_host(self):
+        directory, url, sha = self._repo("ok.py", "x = 1\n")
+        diff = "\n".join(
+            [
+                "--- /dev/null",
+                "+++ b/tests/test_ok.py",
+                "@@ -0,0 +1,2 @@",
+                "+def test_ok():",
+                "+    assert True",
+                "",
+            ]
+        )
+        session = SandboxSession(url, sha, None, runner=run_command)
+        try:
+            session.open()
+            session.apply_diff(diff)
+            result = session.run(["python3", "-m", "compileall", "tests"])
+            self.assertEqual(result["returncode"], 0, result["output"])
+            paths = [item["path"] for item in session.changes()]
+            self.assertIn("tests/test_ok.py", paths)
+        finally:
+            session.close()
+            directory.cleanup()
+        self.assertIsNone(session.work)
 
     def test_mechanical_fix_uses_the_injected_runner(self):
         directory, url, sha = self._repo("a.py", "x = 1\n")

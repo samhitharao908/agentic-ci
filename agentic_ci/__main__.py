@@ -5,17 +5,27 @@ import os
 import sys
 
 from agentic_ci.github import GitHubError
-from agentic_ci.llm import DEFAULT_MODEL, LLMError
+from agentic_ci.llm import DEFAULT_MODEL, LLMError, resolve_llm
 from agentic_ci.pipeline import run
 from agentic_ci.sandbox import SandboxError
 
 
 def main(argv=None):
     parser = argparse.ArgumentParser(
-        description="Read a GitHub pull request. When checks fail, re-run the command and comment the result."
+        description=(
+            "Gated agentic CI harness. "
+            "heal: re-run a failed check and propose a verified fix. "
+            "verify: generate tests from the diff, run them in the sandbox, propose them only if they pass."
+        )
     )
     parser.add_argument("--repo", required=True, help="owner/name")
     parser.add_argument("--pr", required=True, type=int, help="Pull request number")
+    parser.add_argument(
+        "--use-case",
+        choices=["heal", "verify"],
+        default="heal",
+        help="heal (default) repairs a failed check. verify generates tests and runs them.",
+    )
     parser.add_argument(
         "--dry-run",
         action="store_true",
@@ -27,7 +37,7 @@ def main(argv=None):
         dest="use_llm",
         action="store_true",
         default=None,
-        help="Draft the comment with Groq's free plan (needs GROQ_API_KEY)",
+        help="Draft the comment with a model (needs GEMINI_API_KEY, GROQ_API_KEY, HF_TOKEN, or LLM_API_KEY)",
     )
     mode.add_argument(
         "--no-llm",
@@ -47,19 +57,23 @@ def main(argv=None):
     )
     parser.add_argument("--model", default=os.environ.get("LLM_MODEL", DEFAULT_MODEL))
     args = parser.parse_args(argv)
+    llm_token, model, chat_url = resolve_llm(
+        os.environ, model=args.model, url=os.environ.get("LLM_BASE_URL")
+    )
 
     try:
         result = run(
             args.repo,
             args.pr,
             token=os.environ.get("GITHUB_TOKEN") or None,
-            llm_token=os.environ.get("GROQ_API_KEY") or None,
-            model=args.model,
+            llm_token=llm_token,
+            model=model,
             use_llm=args.use_llm,
             dry_run=args.dry_run,
-            chat_url=os.environ.get("LLM_BASE_URL") or None,
+            chat_url=chat_url,
             execute=not args.no_execute,
             open_pr=not args.no_pr,
+            use_case=args.use_case,
         )
     except (GitHubError, LLMError, SandboxError, ValueError) as exc:
         print(str(exc), file=sys.stderr)
@@ -68,8 +82,12 @@ def main(argv=None):
     if result["dry_run"]:
         print(result["body"])
         sys.stdout.flush()
-        note = "(dry run, source={0}, nothing posted)".format(result["source"])
-        if result.get("reproduced"):
+        note = "(dry run, use_case={0}, source={1}, nothing posted)".format(
+            result.get("use_case") or "heal", result["source"]
+        )
+        if result.get("reproduced") and result.get("use_case") == "verify":
+            note += "; generated tests were run in a temporary container"
+        elif result.get("reproduced"):
             note += "; failed commands were re-run in a temporary container"
         print("\n" + note, file=sys.stderr)
     else:
