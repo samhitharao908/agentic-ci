@@ -15,7 +15,7 @@ def main(argv=None):
         description=(
             "Gated agentic CI harness. "
             "heal: re-run a failed check and propose a verified fix. "
-            "verify: generate tests from the diff, run them in the sandbox, propose them only if they pass."
+            "verify: generate tests, run them, and if they fail, a production fix; propose a PR only if pytest passes."
         )
     )
     parser.add_argument("--repo", required=True, help="owner/name")
@@ -24,7 +24,7 @@ def main(argv=None):
         "--use-case",
         choices=["heal", "verify"],
         default="heal",
-        help="heal (default) repairs a failed check. verify generates tests and runs them.",
+        help="heal (default) repairs a failed check. verify writes tests, runs them, and if they fail, a production fix.",
     )
     parser.add_argument(
         "--dry-run",

@@ -5,6 +5,7 @@ from unittest import mock
 from agentic_ci.github import GitHubError
 from agentic_ci.pipeline import (
     _append_verification,
+    _diff_only_production,
     _diff_only_tests,
     _reported_lines,
     extract_diff,
@@ -877,6 +878,27 @@ class VerifyUseCaseTest(unittest.TestCase):
         )
         self.assertTrue(_diff_only_tests(tests))
         self.assertFalse(_diff_only_tests(prod))
+        self.assertTrue(_diff_only_production(prod))
+        self.assertFalse(_diff_only_production(tests))
+        conftest = "\n".join(
+            [
+                "--- /dev/null",
+                "+++ b/tests/conftest.py",
+                "@@ -0,0 +1,2 @@",
+                "+import sys",
+                "+sys.path.insert(0, 'src')",
+            ]
+        )
+        root_conftest = "\n".join(
+            [
+                "--- /dev/null",
+                "+++ b/conftest.py",
+                "@@ -0,0 +1,1 @@",
+                "+# pytest hooks",
+            ]
+        )
+        self.assertTrue(_diff_only_tests(conftest))
+        self.assertTrue(_diff_only_tests(root_conftest))
 
     def test_verify_needs_a_model(self):
         with mock.patch("agentic_ci.pipeline.fetch_pull") as fetch:
@@ -1051,7 +1073,7 @@ class VerifyUseCaseTest(unittest.TestCase):
             {
                 "argv": ["python3", "-m", "pytest", "-q"],
                 "returncode": 2,
-                "output": "ModuleNotFoundError: numpy",
+                "output": "ModuleNotFoundError: No module named 'numpy'",
                 "note": "",
             },
             {
@@ -1074,6 +1096,7 @@ class VerifyUseCaseTest(unittest.TestCase):
         self.assertEqual(complete.call_count, 3)
         self.assertEqual(session.run.call_count, 2)
         self.assertIn("exit 2", result["body"])
+        self.assertIn("numpy and faiss-cpu should already be in the sandbox venv", result["body"])
         self.assertIn("exit 0", result["body"])
         self.assertIn("Would open a pull request into `fix-login` with the verified tests.", result["body"])
 
@@ -1092,6 +1115,17 @@ class VerifyUseCaseTest(unittest.TestCase):
                 "```",
             ]
         )
+        rewrite = "\n".join(
+            [
+                "```diff",
+                "--- /dev/null",
+                "+++ b/tests/test_embed.py",
+                "@@ -0,0 +1,2 @@",
+                "+def test_bad():",
+                "+    assert True",
+                "```",
+            ]
+        )
         session = mock.Mock()
         session.run.return_value = {
             "argv": ["python3", "-m", "pytest", "-q"],
@@ -1103,14 +1137,105 @@ class VerifyUseCaseTest(unittest.TestCase):
         with mock.patch("agentic_ci.pipeline.fetch_pull", return_value=PULL), mock.patch(
             "agentic_ci.pipeline.fetch_files", return_value=FILES
         ), checks, status, mock.patch(
-            "agentic_ci.pipeline.complete", side_effect=[draft, "```done\nfailed\n"]
-        ) as complete, mock.patch("agentic_ci.pipeline.SandboxSession", return_value=session):
+            "agentic_ci.pipeline.complete",
+            side_effect=[draft, rewrite, "```done\nfailed\n"],
+        ), mock.patch("agentic_ci.pipeline.SandboxSession", return_value=session):
             result = run(
                 "acme/app", 7, token=None, llm_token="gsk", dry_run=True, use_case="verify"
             )
+        self.assertEqual(session.apply_diff.call_count, 1)
+        session.reset.assert_not_called()
         self.assertEqual(session.run.call_count, 1)
         self.assertIn("Do not rewrite assertions", result["body"])
+        self.assertIn("patch production files only", result["body"])
         self.assertIn("verification finding", result["body"])
+        self.assertNotIn("Tests PR:", result["body"])
+        self.assertNotIn("Fix PR:", result["body"])
+
+    def test_assertion_failure_then_production_fix_would_open_a_fix_pr(self):
+        tests = "\n".join(
+            [
+                "```diff",
+                "--- /dev/null",
+                "+++ b/tests/test_embed.py",
+                "@@ -0,0 +1,3 @@",
+                "+from embed import add",
+                "+def test_add():",
+                "+    assert add(1, 1) == 2",
+                "```",
+                "```run",
+                "python3 -m pytest -q",
+                "```",
+            ]
+        )
+        prod = "\n".join(
+            [
+                "```diff",
+                "--- a/src/embed.py",
+                "+++ b/src/embed.py",
+                "@@ -1,2 +1,2 @@",
+                "-def add(a, b):",
+                "-    return a - b",
+                "+def add(a, b):",
+                "+    return a + b",
+                "```",
+                "```run",
+                "python3 -m pytest -q",
+                "```",
+            ]
+        )
+        mixed_diff = "\n".join(
+            [
+                "--- /dev/null",
+                "+++ b/tests/test_embed.py",
+                "@@ -0,0 +1,3 @@",
+                "+from embed import add",
+                "+def test_add():",
+                "+    assert add(1, 1) == 2",
+                "--- a/src/embed.py",
+                "+++ b/src/embed.py",
+                "@@ -1,2 +1,2 @@",
+                "-def add(a, b):",
+                "-    return a - b",
+                "+def add(a, b):",
+                "+    return a + b",
+            ]
+        )
+        session = mock.Mock()
+        session.run.side_effect = [
+            {
+                "argv": ["python3", "-m", "pytest", "-q"],
+                "returncode": 1,
+                "output": "1 failed\nassert 0 == 2",
+                "note": "",
+            },
+            {
+                "argv": ["python3", "-m", "pytest", "-q"],
+                "returncode": 0,
+                "output": "1 passed",
+                "note": "",
+            },
+        ]
+        session.diff_text.return_value = mixed_diff
+        checks, status = _quiet_checks()
+        with mock.patch("agentic_ci.pipeline.fetch_pull", return_value=PULL), mock.patch(
+            "agentic_ci.pipeline.fetch_files", return_value=FILES
+        ), checks, status, mock.patch(
+            "agentic_ci.pipeline.complete", side_effect=[tests, prod, "```done\nok\n"]
+        ), mock.patch("agentic_ci.pipeline.SandboxSession", return_value=session):
+            result = run(
+                "acme/app", 7, token=None, llm_token="gsk", dry_run=True, use_case="verify"
+            )
+        self.assertEqual(session.apply_diff.call_count, 2)
+        session.reset.assert_not_called()
+        self.assertEqual(session.run.call_count, 2)
+        self.assertIn("Applied the production fix in the sandbox.", result["body"])
+        self.assertIn("exit 0", result["body"])
+        self.assertIn(
+            "Would open a pull request into `fix-login` with the verified diff.",
+            result["body"],
+        )
+        self.assertIn("Fix PR:", result["body"])
         self.assertNotIn("Tests PR:", result["body"])
 
 

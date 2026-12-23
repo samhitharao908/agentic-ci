@@ -17,6 +17,7 @@ from agentic_ci.sandbox import (
     docker_argv,
     files_after_diff,
     fix_argv,
+    pip_packages,
     reproduce,
     run_command,
     run_in_docker,
@@ -64,6 +65,34 @@ class CommandParseTest(unittest.TestCase):
             ["ruff", "format", "."],
         )
         self.assertIsNone(fix_argv(["python3", "-m", "pytest", "-q"]))
+
+    def test_pip_packages_keeps_small_wheels_and_drops_torch(self):
+        directory = tempfile.TemporaryDirectory()
+        try:
+            pathlib.Path(directory.name, "requirements.txt").write_text(
+                "\n".join(
+                    [
+                        "numpy",
+                        "faiss-cpu",
+                        "sentence-transformers",
+                        "torch",
+                        "openai",
+                        "pymupdf",
+                        "python-dotenv",
+                    ]
+                )
+                + "\n"
+            )
+            packages = pip_packages(directory.name)
+        finally:
+            directory.cleanup()
+        self.assertEqual(packages[0], "numpy")
+        self.assertIn("faiss-cpu", packages)
+        self.assertIn("pymupdf", packages)
+        self.assertIn("python-dotenv", packages)
+        self.assertNotIn("torch", packages)
+        self.assertNotIn("sentence-transformers", packages)
+        self.assertNotIn("openai", packages)
 
     def test_github_checkout_downloads_the_archive_with_the_api_token(self):
         buffer = io.BytesIO()
@@ -229,6 +258,35 @@ class ReproduceTest(unittest.TestCase):
             self.assertEqual(result["returncode"], 0, result["output"])
             paths = [item["path"] for item in session.changes()]
             self.assertIn("tests/test_ok.py", paths)
+            update = "\n".join(
+                [
+                    "--- a/tests/test_ok.py",
+                    "+++ b/tests/test_ok.py",
+                    "@@ -1,2 +1,4 @@",
+                    " def test_ok():",
+                    "     assert True",
+                    "+def test_also():",
+                    "+    assert True",
+                    "",
+                ]
+            )
+            session.apply_diff(update)
+            text = pathlib.Path(session.work, "tests/test_ok.py").read_text()
+            self.assertIn("def test_also():", text)
+            rewrite = "\n".join(
+                [
+                    "--- /dev/null",
+                    "+++ b/tests/test_ok.py",
+                    "@@ -0,0 +1,2 @@",
+                    "+def test_rewritten():",
+                    "+    assert True",
+                    "",
+                ]
+            )
+            session.apply_diff(rewrite)
+            text = pathlib.Path(session.work, "tests/test_ok.py").read_text()
+            self.assertIn("def test_rewritten():", text)
+            self.assertNotIn("def test_ok():", text)
         finally:
             session.close()
             directory.cleanup()
@@ -283,6 +341,7 @@ class DockerArgvTest(unittest.TestCase):
         self.assertIn("--read-only", argv)
         self.assertEqual(argv[argv.index("--cap-drop") + 1], "ALL")
         self.assertIn("no-new-privileges", argv)
+        self.assertIn("PYTHONPATH=/work/src:/work", argv)
         self.assertEqual(argv[argv.index("--memory") + 1], "512m")
         self.assertEqual(argv[argv.index("--cpus") + 1], "1")
         self.assertEqual(argv[argv.index("--pids-limit") + 1], "128")

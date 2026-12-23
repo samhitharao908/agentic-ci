@@ -24,6 +24,18 @@ _PYTHON_MODULES = {"pytest", "unittest", "compileall", "ruff"}
 _SHELL = set("|&;<>$`")
 _MAX_COMMANDS = 4
 _OUTPUT_LIMIT = 2000
+_VENV = ".agentic-venv"
+_PIP_ALLOW = {
+    "numpy",
+    "faiss-cpu",
+    "faiss",
+    "pymupdf",
+    "python-dotenv",
+    "pytest",
+    "pytest-cov",
+}
+_REQ_FILES = ("requirements.txt", "requirements-dev.txt", "requirements-test.txt")
+_REQ_NAME = re.compile(r"^\s*([A-Za-z0-9_.-]+)")
 _PY_LINE = re.compile(r"(?P<path>(?:[\w.-]+/)*[\w.-]+\.py):(?P<line>\d+)")
 SANDBOX_IMAGE = "agentic-ci-sandbox:local"
 _DOCKER_MISSING = (
@@ -305,12 +317,20 @@ def _docker_cli_env():
     return env
 
 
-def docker_argv(argv, work, name):
+def docker_argv(
+    argv,
+    work,
+    name,
+    network="none",
+    memory="512m",
+    tmpfs_size="64m",
+):
     """Build a restricted ``docker run`` for one allowlisted command.
 
-    The checkout is mounted at ``/work``. The container has no network, a
+    The checkout is mounted at ``/work``. Test runs have no network, a
     read-only root, and no Docker socket. Mounting the socket would give the
-    command root-equivalent control of the host.
+    command root-equivalent control of the host. Dependency install may use
+    ``network='bridge'`` so pip can fetch allowlisted wheels.
     """
     mount = "{0}:/work:rw".format(os.path.abspath(work))
     user = "{0}:{1}".format(os.getuid(), os.getgid())
@@ -321,7 +341,7 @@ def docker_argv(argv, work, name):
         "--name",
         name,
         "--network",
-        "none",
+        network,
         "--cap-drop",
         "ALL",
         "--security-opt",
@@ -329,12 +349,12 @@ def docker_argv(argv, work, name):
         "--pids-limit",
         "128",
         "--memory",
-        "512m",
+        memory,
         "--cpus",
         "1",
         "--read-only",
         "--tmpfs",
-        "/tmp:rw,nosuid,nodev,mode=1777,size=64m",
+        "/tmp:rw,nosuid,nodev,mode=1777,size={0}".format(tmpfs_size),
         "--pull",
         "never",
         "-w",
@@ -351,15 +371,22 @@ def docker_argv(argv, work, name):
         "RUFF_CACHE_DIR=/tmp/ruff",
         "-e",
         "XDG_CACHE_HOME=/tmp",
+        "-e",
+        "PYTHONPATH=/work/src:/work",
         SANDBOX_IMAGE,
         *list(argv),
     ]
 
 
-def _assert_restricted(command):
+def _assert_restricted(command, allow_network=False):
     if "--privileged" in command or "docker.sock" in " ".join(command):
         raise SandboxError("Refusing to start a sandbox with host Docker access.")
-    if command[command.index("--network") + 1] != "none":
+    network = command[command.index("--network") + 1]
+    if allow_network:
+        if network not in ("none", "bridge"):
+            raise SandboxError("Refusing to start a sandbox with network access.")
+        return
+    if network != "none":
         raise SandboxError("Refusing to start a sandbox with network access.")
 
 
@@ -623,7 +650,164 @@ def _cached_diff(work):
 
 def _reset_work(work):
     _git(["reset", "--hard", "HEAD"], cwd=work, token=None)
-    _git(["clean", "-fd"], cwd=work, token=None)
+    _git(["clean", "-fd", "-e", _VENV], cwd=work, token=None)
+
+
+def _ignore_venv(work):
+    exclude = os.path.join(work, ".git", "info", "exclude")
+    os.makedirs(os.path.dirname(exclude), exist_ok=True)
+    marker = _VENV + "/"
+    try:
+        with open(exclude, "r", encoding="utf-8") as handle:
+            current = handle.read()
+    except OSError:
+        current = ""
+    if marker not in current:
+        with open(exclude, "a", encoding="utf-8") as handle:
+            handle.write("\n{0}\n".format(marker))
+
+
+def pip_packages(work):
+    """Allowlisted wheels to install: numpy, faiss-cpu, plus matching requirements.txt names.
+
+    Heavy packages (torch, sentence-transformers, openai) are skipped so the
+    512 MB sandbox can still run. The agent cannot run pip itself.
+    """
+    wanted = ["numpy", "faiss-cpu"]
+    seen = {name.lower().replace("_", "-") for name in wanted}
+    for filename in _REQ_FILES:
+        path = os.path.join(work, filename)
+        if not os.path.isfile(path):
+            continue
+        try:
+            with open(path, "r", encoding="utf-8") as handle:
+                raw = handle.read()
+        except OSError:
+            continue
+        for line in raw.splitlines():
+            line = line.split("#", 1)[0].strip()
+            if not line or line.startswith("-"):
+                continue
+            match = _REQ_NAME.match(line)
+            if not match:
+                continue
+            name = match.group(1).lower().replace("_", "-")
+            if name in _PIP_ALLOW and name not in seen:
+                wanted.append(name)
+                seen.add(name)
+    return wanted
+
+
+def _venv_python(work, inside_container):
+    if inside_container:
+        return "/work/{0}/bin/python".format(_VENV)
+    return os.path.join(work, _VENV, "bin", "python")
+
+
+def _bind_venv(argv, work, inside_container):
+    host_python = os.path.join(work, _VENV, "bin", "python")
+    if not os.path.isfile(host_python):
+        return list(argv)
+    python = _venv_python(work, inside_container)
+    program = os.path.basename(argv[0])
+    if program in _PYTHON:
+        return [python] + list(argv[1:])
+    if program == "pytest":
+        return [python, "-m", "pytest"] + list(argv[1:])
+    return list(argv)
+
+
+def _docker_once(argv, work, timeout, network="none", memory="512m", tmpfs_size="64m"):
+    name = _container_name()
+    command = docker_argv(
+        argv, work, name, network=network, memory=memory, tmpfs_size=tmpfs_size
+    )
+    _assert_restricted(command, allow_network=(network != "none"))
+    try:
+        completed = _run_docker(command, timeout)
+    except subprocess.TimeoutExpired as exc:
+        _remove_container(name)
+        output = _trim("{0}\n{1}".format(exc.stdout or "", exc.stderr or ""))
+        return None, output, "timed out"
+    output = _trim("{0}\n{1}".format(completed.stdout or "", completed.stderr or ""))
+    return completed.returncode, output, ""
+
+
+def install_project_deps(work):
+    """Create /work/.agentic-venv and pip-install allowlisted wheels. Network only here."""
+    _ignore_venv(work)
+    packages = pip_packages(work)
+    code, output, note = _docker_once(
+        ["python3", "-m", "venv", "/work/{0}".format(_VENV)],
+        work,
+        timeout=60,
+    )
+    if code != 0:
+        return "Could not create a sandbox venv. {0}".format(note or output[:400])
+    pip = "/work/{0}/bin/pip".format(_VENV)
+    code, output, note = _docker_once(
+        [pip, "install", "--no-cache-dir", "--disable-pip-version-check"] + packages,
+        work,
+        timeout=180,
+        network="bridge",
+        memory="1g",
+        tmpfs_size="256m",
+    )
+    if code != 0:
+        return "Could not install {0}. {1}".format(
+            ", ".join(packages), note or output[:400]
+        )
+    return "Installed in the sandbox venv: {0}.".format(", ".join(packages))
+
+
+def _new_file_bodies(diff_text):
+    """Path and content for --- /dev/null files in a unified diff."""
+    files = []
+    lines = (diff_text or "").splitlines()
+    index = 0
+    while index < len(lines):
+        line = lines[index]
+        if line.startswith("--- ") and index + 1 < len(lines) and lines[index + 1].startswith("+++ "):
+            old = line[4:].strip()
+            new = lines[index + 1][4:].strip()
+            if new.startswith("b/"):
+                new = new[2:]
+            index += 2
+            if index < len(lines) and lines[index].startswith("@@"):
+                index += 1
+            body = []
+            while index < len(lines):
+                nxt = lines[index]
+                if nxt.startswith("--- ") and index + 1 < len(lines) and lines[index + 1].startswith("+++ "):
+                    break
+                if nxt.startswith("+") and not nxt.startswith("+++"):
+                    body.append(nxt[1:])
+                index += 1
+            if old == "/dev/null" or old.endswith("/dev/null"):
+                files.append((new, "\n".join(body) + ("\n" if body else "")))
+            continue
+        index += 1
+    return files
+
+
+def _materialize_new_files(work, diff_text):
+    """Write --- /dev/null files from a diff when git apply cannot (file already exists)."""
+    bodies = _new_file_bodies(diff_text)
+    if not bodies:
+        return False
+    root = os.path.abspath(work)
+    for path, content in bodies:
+        if not path or path == "/dev/null":
+            continue
+        full = os.path.abspath(os.path.join(work, path))
+        if full != root and not full.startswith(root + os.sep):
+            raise SandboxError("Refusing to write a path outside the checkout.")
+        parent = os.path.dirname(full)
+        if parent:
+            os.makedirs(parent, exist_ok=True)
+        with open(full, "w", encoding="utf-8") as handle:
+            handle.write(content)
+    return True
 
 
 def files_after_diff(clone_url, sha, token, diff_text):
@@ -652,6 +836,7 @@ class SandboxSession:
         self.timeout = timeout
         self.work = None
         self.runs = 0
+        self.deps_note = ""
 
     def open(self):
         _accepted_clone_url(self.clone_url)
@@ -659,6 +844,8 @@ class SandboxSession:
             _ensure_sandbox_image()
         self.work = tempfile.mkdtemp(prefix="agentic-ci-")
         checkout(self.clone_url, self.sha, self.token, self.work)
+        if self.runner is run_in_docker:
+            self.deps_note = install_project_deps(self.work)
 
     def close(self):
         if self.work:
@@ -671,10 +858,18 @@ class SandboxSession:
         _reset_work(self.work)
 
     def apply_diff(self, diff_text):
+        """Apply a patch on the current tree. The worktree is not reset.
+
+        A full ``--- /dev/null`` file that already exists is overwritten.
+        """
         if not self.work:
             raise SandboxError("The sandbox session is closed.")
-        self.reset()
-        _apply_diff(self.work, diff_text, self.token)
+        try:
+            _apply_diff(self.work, diff_text, self.token)
+        except SandboxError:
+            if _materialize_new_files(self.work, diff_text):
+                return
+            raise
 
     def run(self, argv):
         if not self.work:
@@ -684,6 +879,8 @@ class SandboxSession:
         self.runs += 1
         if self.runs > _MAX_COMMANDS:
             raise SandboxError("The sandbox allows at most {0} commands.".format(_MAX_COMMANDS))
+        inside = self.runner is run_in_docker
+        argv = _bind_venv(list(argv), self.work, inside)
         return self.runner(list(argv), self.work, timeout=self.timeout)
 
     def changes(self):

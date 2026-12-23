@@ -22,8 +22,9 @@ _AGENT_TOOLS = [
         "function": {
             "name": "apply_patch",
             "description": (
-                "Apply a tests-only patch in the sandbox. Prefer a unified diff "
-                "(--- /dev/null, +++ b/tests/test_name.py). Codex apply_patch "
+                "Apply a unified diff in the sandbox. First, tests only "
+                "(--- /dev/null, +++ b/tests/test_name.py). After pytest exit 1, "
+                "a minimal production bugfix is allowed. Codex apply_patch "
                 "(*** Begin Patch / *** Add File) is also accepted."
             ),
             "parameters": {

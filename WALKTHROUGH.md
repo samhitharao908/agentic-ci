@@ -278,7 +278,7 @@ The agent is stdlib only (`urllib`, `subprocess`, `argparse`, `unittest`, `zipfi
 - Model patch, including a bare `@@` hunk, re-run in a fresh sandbox
 - New PR onto the original branch when that re-run passes
 - Nothing is merged
-- **`verify` use case:** the model drives one sandbox session with ```diff (tests only), ```run (allowlisted), and ```done. Pytest stdout is fed back. A tests PR opens only if a command exits 0. Production files are refused. Assertion failures (exit 1) are findings.
+- **`verify` use case:** the model drives one sandbox session with ```diff (tests first; production only after pytest exit 1), ```run (allowlisted), and ```done. Pytest stdout is fed back. If assertions fail, the agent patches production and re-runs pytest. A PR opens only if a command exits 0 (tests PR or Fix PR). Nothing is merged. Assertions are not rewritten to pass.
 
 **Not done**
 

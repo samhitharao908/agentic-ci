@@ -1,4 +1,4 @@
-"""Gated harness: heal a failed check, or generate tests from a diff and run them."""
+"""Gated harness: heal a failed check, or generate tests, run them, and fix production if they fail."""
 
 import re
 
@@ -48,13 +48,13 @@ _ENV_ASSIGN = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*=")
 _ENV_LABEL = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*:\s")
 _ARROW_PATH = re.compile(r"-->\s*((?:[\w.-]+/)*[\w.-]+\.py):(\d+)")
 _TEST_FILE = re.compile(
-    r"(^|/)(tests?/.*\.py|test_[^/]+\.py|[^/]+_test\.py)$",
+    r"(^|/)(tests?/.*\.py|test_[^/]+\.py|[^/]+_test\.py|conftest\.py)$",
     re.IGNORECASE,
 )
 USE_CASES = ("heal", "verify")
 _VERIFY_COMMANDS = [["python3", "-m", "pytest", "-q"]]
 _VERIFY_REPAIRS = 2
-_AGENT_STEPS = 8
+_AGENT_STEPS = 14
 _RUN_FENCE = re.compile(r"```run\s*\n(.*?)```", re.DOTALL | re.IGNORECASE)
 _DONE_FENCE = re.compile(r"```done\b", re.IGNORECASE)
 _VERIFY_AGENT_SYSTEM = (
@@ -63,20 +63,29 @@ _VERIFY_AGENT_SYSTEM = (
     "Call only apply_patch, run, and done. Do not call repo_browser or any other function. "
     "If apply_patch arguments fail to parse, write a ```diff fence instead. "
     "You may also write these fences instead of calling tools.\n"
-    "1. apply_patch / ```diff: tests only (tests/test_*.py, test_*.py, or *_test.py). "
-    "New files: --- /dev/null, +++ b/tests/test_name.py, @@ -0,0 +1,N @@, every line starts with +.\n"
+    "1. apply_patch / ```diff: first, tests only (tests/test_*.py, test_*.py, *_test.py, "
+    "tests/conftest.py, conftest.py). "
+    "New files: --- /dev/null, +++ b/tests/test_name.py, @@ -0,0 +1,N @@, every line starts with +. "
+    "Patches stack on the current tree; a full --- /dev/null file overwrites. Prefer a full new file. "
+    "After pytest exits 1, apply a minimal production bugfix. Do not change test files then.\n"
     "2. run / ```run: one allowlisted command, usually python3 -m pytest -q. "
     "Allowed: ruff, pytest, python/python3 -m pytest|unittest|compileall|ruff. No shell, no pip, no network.\n"
-    "3. done / ```done after pytest has been run.\n"
-    "Use pytest and the standard library only. Do not import numpy or faiss. "
+    "3. done / ```done after pytest has passed, or if a production fix cannot be verified.\n"
+    "The sandbox venv has numpy and faiss-cpu (and other small packages from requirements.txt). "
+    "PYTHONPATH includes src/. You cannot pip install. Do not import sentence-transformers, torch, or openai; "
+    "stub those in tests/conftest.py or sys.modules if production code needs them. "
     "After a diff is applied you must run a command. "
-    "If pytest exits 2 (import/syntax), fix the test files and run again. "
-    "If pytest exits 1 (assertions), do not rewrite tests to pass. Use done. "
-    "Do not modify production source files."
+    "If pytest exits 2 (import/syntax), fix the tests and run again. Do not stop. "
+    "If pytest exits 1 (assertions), do not rewrite tests to pass. Patch production source, then run pytest again. "
+    "If pytest exits 0, use done."
 )
 _COLLECTION_HINT = re.compile(
     r"ImportError|ModuleNotFoundError|SyntaxError|IndentationError|"
     r"ERROR collecting|no tests ran|UsageError|collected 0 item",
+    re.IGNORECASE,
+)
+_STUB_HINT = re.compile(
+    r"No module named ['\"]?(numpy|faiss|faiss\.[^'\"]+)['\"]?",
     re.IGNORECASE,
 )
 
@@ -986,6 +995,14 @@ def _diff_only_tests(diff):
     return all(_TEST_FILE.search(path) for path in paths)
 
 
+def _diff_only_production(diff):
+    """True when every changed path is a production (non-test) file."""
+    paths = _diff_paths(diff)
+    if not paths:
+        return False
+    return all(not _TEST_FILE.search(path) for path in paths)
+
+
 def _posted_result(source, body, url, dry_run, reproduced, use_case):
     return {
         "source": source,
@@ -1234,7 +1251,8 @@ def verify_user_prompt(pull, files, failures=None, checks_note=None):
             chunks.append(header)
     prompt = (
         "Generate tests for this pull request, apply them with a ```diff, "
-        "then run them yourself with a ```run fence.\n\n"
+        "then run them yourself with a ```run fence. "
+        "If pytest exits 1, apply a minimal production fix (not tests) and run pytest again.\n\n"
         "Title: {0}\nAuthor: {1}\nDescription:\n{2}\n\nDiff excerpts:\n{3}"
     ).format(
         title,
@@ -1251,6 +1269,9 @@ def verify_user_prompt(pull, files, failures=None, checks_note=None):
 
 def drive_verify_agent(session, llm_token, model, user_prompt, url=None):
     """Let the model apply diffs and run allowlisted commands in one sandbox session."""
+    deps = getattr(session, "deps_note", None)
+    if isinstance(deps, str) and deps.strip():
+        user_prompt = "Sandbox setup:\n{0}\n\n{1}".format(deps.strip(), user_prompt)
     messages = [
         {"role": "system", "content": _VERIFY_AGENT_SYSTEM},
         {"role": "user", "content": user_prompt},
@@ -1268,17 +1289,28 @@ def drive_verify_agent(session, llm_token, model, user_prompt, url=None):
         diff = extract_diff(reply)
         argv = extract_run(reply)
         raw_run = _RUN_FENCE.search(reply or "") is not None
-        if assertion_failed and diff:
-            notes.append("Ignored a new diff. pytest already ran and failed (exit 1).")
-            diff = None
         if diff:
-            if not _diff_only_tests(diff):
-                session.reset()
-                notes.append("Refused: the diff is not tests-only. Worktree reset.")
+            if not assertion_failed:
+                if not _diff_only_tests(diff):
+                    session.reset()
+                    notes.append("Refused: the diff is not tests-only. Worktree reset.")
+                    diff = None
+                else:
+                    try:
+                        session.apply_diff(diff)
+                        notes.append("Applied the test diff in the sandbox.")
+                    except SandboxError as exc:
+                        notes.append("git apply failed: {0}".format(exc))
+            elif not _diff_only_production(diff):
+                notes.append(
+                    "Refused: after pytest exit 1, patch production files only. "
+                    "Do not rewrite tests."
+                )
+                diff = None
             else:
                 try:
                     session.apply_diff(diff)
-                    notes.append("Applied the test diff in the sandbox.")
+                    notes.append("Applied the production fix in the sandbox.")
                 except SandboxError as exc:
                     notes.append("git apply failed: {0}".format(exc))
         if raw_run and argv is None:
@@ -1299,7 +1331,16 @@ def drive_verify_agent(session, llm_token, model, user_prompt, url=None):
                     assertion_failed = True
                     last_passed = False
                     notes.append(
-                        "Tests ran and failed. Do not rewrite assertions. Use ```done```."
+                        "Tests ran and failed. Do not rewrite assertions. "
+                        "Apply a minimal production fix with ```diff, then run pytest again."
+                    )
+                elif code != 0 and _STUB_HINT.search(output):
+                    notes.append(
+                        "numpy and faiss-cpu should already be in the sandbox venv. "
+                        "Use the venv interpreter (python3 -m pytest). If the import still "
+                        "fails, stub the missing module in tests/conftest.py, rewrite the "
+                        "test file as --- /dev/null, and run pytest again. Do not pip install. "
+                        "Do not use ```done yet."
                     )
         done = _DONE_FENCE.search(reply or "") is not None
         if notes:
@@ -1319,12 +1360,16 @@ def drive_verify_agent(session, llm_token, model, user_prompt, url=None):
                 }
             )
         else:
-            messages.append(
-                {
-                    "role": "user",
-                    "content": "No tool used. Write a ```diff of tests and/or a ```run command, or ```done```.",
-                }
-            )
+            if assertion_failed:
+                nudge = (
+                    "No tool used. Write a ```diff of a production fix and a ```run of pytest, "
+                    "or ```done```."
+                )
+            else:
+                nudge = (
+                    "No tool used. Write a ```diff of tests and/or a ```run command, or ```done```."
+                )
+            messages.append({"role": "user", "content": nudge})
         if done:
             break
     return {
@@ -1346,7 +1391,7 @@ def _run_verify(
     execute=True,
     open_pr=True,
 ):
-    """Generate tests from the PR diff, run them in the sandbox, propose them only if they pass."""
+    """Generate tests, run them, and if they fail, verify a production fix. Propose a PR only if pytest passes."""
     owner, name = parse_repo(repo)
     if use_llm is None:
         use_llm = bool(llm_token)
@@ -1365,7 +1410,7 @@ def _run_verify(
         [
             "### agentic-ci",
             "",
-            "_Use case: verify (the agent writes tests and runs them in the sandbox)._",
+            "_Use case: verify (the agent writes tests, runs them, and if they fail, a production fix)._",
             "",
         ]
     )
@@ -1393,6 +1438,7 @@ def _run_verify(
     session = SandboxSession(clone_url, head_sha, token)
     ran = True
     verified = None
+    purpose = "tests"
     try:
         session.open()
         driven = drive_verify_agent(
@@ -1403,23 +1449,22 @@ def _run_verify(
             url=chat_url,
         )
         body = header + driven["transcript"] + footer
-        if driven.get("assertion_failed"):
-            body = body.rstrip() + (
-                "\n\n- pytest ran and failed. That is a verification finding on the "
-                "pull request, not a broken test file. Tests were not rewritten to pass.\n"
-            )
         if driven.get("passed"):
             diff_text = session.diff_text()
-            if diff_text and _diff_only_tests(diff_text):
+            if diff_text:
                 verified = diff_text
-            elif diff_text:
-                body = body.rstrip() + (
-                    "\n\n- The sandbox changed files that are not tests. A PR was not opened.\n"
-                )
+                if not _diff_only_tests(diff_text):
+                    purpose = "fix"
             else:
                 body = body.rstrip() + (
-                    "\n\n- pytest passed but the sandbox had no test diff. A PR was not opened.\n"
+                    "\n\n- pytest passed but the sandbox had no diff. A PR was not opened.\n"
                 )
+        elif driven.get("assertion_failed"):
+            body = body.rstrip() + (
+                "\n\n- pytest ran and failed. That is a verification finding. "
+                "Tests were not rewritten to pass. A production fix was not verified. "
+                "A PR was not opened.\n"
+            )
         else:
             body = body.rstrip() + (
                 "\n\n- The agent did not get a passing sandbox run. A PR was not opened.\n"
@@ -1438,6 +1483,6 @@ def _run_verify(
         verified,
         dry_run,
         open_pr,
-        purpose="tests",
+        purpose=purpose,
     )
     return _finish(owner, name, number, token, body, source, dry_run, ran, "verify")

@@ -5,7 +5,7 @@ A **gated agentic CI harness** with two use cases. It is not an unsolicited revi
 | `--use-case` | What it does |
 |---|---|
 | `heal` (default) | When checks fail, re-run the failed command in Docker. If a verified fix passes, open a new PR. |
-| `verify` | The model drives a sandbox session itself: `apply_patch` / ```diff of tests and `run` / ```run (`python3 -m pytest -q`, `ruff`, …). Native gpt-oss tool calls are converted to those fences (Groq 400 `tool_use_failed` is recovered). The harness executes allowlisted commands in Docker and feeds stdout back. A tests PR opens only if a command exits 0. Production files are refused. Assertion failures are findings, not rewritten. |
+| `verify` | The model drives a sandbox session itself: `apply_patch` / ```diff of tests first, then `run` / ```run (`python3 -m pytest -q`, `ruff`, …). On session open the harness pip-installs **allowlisted** wheels (`numpy`, `faiss-cpu`, plus matching names from `requirements.txt`; not torch or sentence-transformers) into a venv. The agent cannot run pip. Pytest still has no network. If pytest exits 2, the agent repairs tests. If pytest exits 1, it must not weaken assertions; it applies a minimal production fix and re-runs pytest. A PR opens only if a command exits 0 (`purpose=tests` when the diff is tests-only, `purpose=fix` when production files changed). Nothing is merged. |
 
 Nothing merges, and there is no `skill.md` yet. The comment still quotes the failed job log. It then checks that commit out in a temporary directory, re-runs the failed command in an ephemeral container, and records the exit code. Exit 0 means that command passed in the sandbox. Any other exit means the failure reproduced and the code is not correct. The container and the temporary directory are deleted. When a verified diff passes in the sandbox, a **new** pull request is opened onto the original branch. The original branch is not updated directly. Nothing is merged. Pass `--no-pr` to keep the comment only.
 
@@ -40,7 +40,7 @@ python3 -m agentic_ci --repo owner/name --pr 12 --dry-run --no-llm --no-execute
 # Comment on the original PR, but do not open a fix PR.
 python3 -m agentic_ci --repo owner/name --pr 12 --no-pr
 
-# Generate tests from the diff, run pytest in the sandbox, print the verdict.
+# Generate tests, run pytest, and if they fail, a production fix. Print the verdict.
 python3 -m agentic_ci --repo owner/name --pr 12 --use-case verify --dry-run --llm
 ```
 
