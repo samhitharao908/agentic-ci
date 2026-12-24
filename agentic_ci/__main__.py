@@ -92,7 +92,14 @@ def main(argv=None):
         print("\n" + note, file=sys.stderr)
     else:
         print("Posted {0} comment: {1}".format(result["source"], result["url"]))
+    _print_tools(result)
     return 0
+
+
+def _print_tools(result):
+    tools = result.get("tools") or []
+    if tools:
+        print("Tools: {0}".format(" → ".join(tools)), file=sys.stderr)
 
 
 if __name__ == "__main__":

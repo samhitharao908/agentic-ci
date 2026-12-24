@@ -522,8 +522,13 @@ def _with_fix(result, work, timeout, runner):
     return result
 
 
-def reproduce(clone_url, sha, token, commands, timeout=60, runner=None):
-    """Check out one commit, run commands in the sandbox, try a mechanical fix, delete the tree."""
+def reproduce(clone_url, sha, token, commands, timeout=60, runner=None, apply_fix=True):
+    """Check out one commit, re-run commands, and delete the tree.
+
+    ``apply_fix`` runs ruff's writing form in that same checkout. Direct
+    callers keep that. The heal router passes False and calls
+    ``run_mechanical_fix`` only when the failure is ruff.
+    """
     if not commands:
         return []
     _accepted_clone_url(clone_url)
@@ -537,12 +542,36 @@ def reproduce(clone_url, sha, token, commands, timeout=60, runner=None):
         for argv in commands:
             result = execute(argv, work, timeout=timeout)
             if result["returncode"] not in (0, None):
-                result = _with_fix(result, work, timeout, execute)
+                if apply_fix:
+                    result = _with_fix(result, work, timeout, execute)
+                else:
+                    result["snippets"] = source_snippets(work, result.get("output") or "")
             else:
                 result["snippets"] = []
                 result["diff"] = ""
                 result["after"] = None
             results.append(result)
+        return results
+    finally:
+        shutil.rmtree(work, ignore_errors=True)
+
+
+def run_mechanical_fix(clone_url, sha, token, commands, timeout=60, runner=None):
+    """Check out a fresh tree, run ruff --fix or ruff format, re-run, delete the tree."""
+    fixable = [list(argv) for argv in commands if fix_argv(argv)]
+    if not fixable:
+        return []
+    _accepted_clone_url(clone_url)
+    execute = runner or run_in_docker
+    work = tempfile.mkdtemp(prefix="agentic-ci-")
+    try:
+        if execute is run_in_docker:
+            _ensure_sandbox_image()
+        checkout(clone_url, sha, token, work)
+        results = []
+        for argv in fixable:
+            failed = {"argv": list(argv), "returncode": 1, "output": "", "note": ""}
+            results.append(_with_fix(failed, work, timeout, execute))
         return results
     finally:
         shutil.rmtree(work, ignore_errors=True)

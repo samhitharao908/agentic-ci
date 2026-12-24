@@ -1,4 +1,4 @@
-"""Gated harness: heal a failed check, or generate tests, run them, and fix production if they fail."""
+"""Gated harness. Heal is a tool router. Verify is the sandbox agent loop."""
 
 import re
 
@@ -479,7 +479,8 @@ def local_reproduction(pull, owner, repo, token, failures):
             }
         ]
     try:
-        return reproduce(clone_url, sha, token, commands)
+        # The router owns ruff --fix. This checkout only re-runs the failed command.
+        return reproduce(clone_url, sha, token, commands, apply_fix=False)
     except SandboxError as exc:
         return [
             {
@@ -1119,7 +1120,10 @@ def run(
     open_pr=True,
     use_case="heal",
 ):
-    """Dispatch one gated use case: heal a failure, or generate and run tests.
+    """Dispatch one gated use case.
+
+    Heal loads the pull request and hands it to the tool router in
+    ``agentic_ci.tools``. Verify keeps its own sandbox agent loop.
 
     use_llm: True forces a model call, False skips it, None uses the model only
     when llm_token is set.
@@ -1156,7 +1160,9 @@ def _run_heal(
     execute=True,
     open_pr=True,
 ):
-    """When checks fail, re-run the command and propose a verified fix."""
+    """Load the pull request and hand it to the heal tool router."""
+    from agentic_ci.tools import HealContext, run_heal
+
     owner, name = parse_repo(repo)
     if use_llm is None:
         use_llm = bool(llm_token)
@@ -1170,46 +1176,25 @@ def _run_heal(
     files = summarize_files(fetch_files(owner, name, number, token))
     sha = ((pull.get("head") or {}).get("sha")) or ""
     failures, checks_note = load_failures(owner, name, sha, token)
-    reproduction = local_reproduction(pull, owner, name, token, failures) if execute and failures else None
-    if use_llm:
-        body = model_comment(
-            pull,
-            files,
-            llm_token,
-            model,
-            failures=failures,
-            checks_note=checks_note,
-            reproduction=reproduction,
-            url=chat_url,
-        )
-        source = "llm"
-    else:
-        body = plain_comment(
-            pull, files, failures=failures, checks_note=checks_note, reproduction=reproduction
-        )
-        source = "plain"
-
-    model_diff = extract_diff(body) if use_llm else None
-    commands = [item["argv"] for item in (reproduction or []) if item.get("argv")]
-    verdict = None
-    if model_diff and _needs_model_fix(reproduction):
-        if commands:
-            clone_url, fix_sha = _clone_target(pull, owner, name)
-            try:
-                verdict = verify_diff(clone_url, fix_sha, token, commands, model_diff)
-            except SandboxError as exc:
-                verdict = {"applied": False, "note": str(exc), "results": []}
-            body = _append_verification(body, verdict)
-        else:
-            body = body.rstrip() + "\n\nFix check:\n\n- The diff was not re-run because the checkout failed.\n"
-
-    verified_diff, _origin = _verified_diff(reproduction, model_diff, verdict)
-    body = _maybe_open_pr(
-        body, pull, owner, name, number, token, sha, verified_diff, dry_run, open_pr, purpose="fix"
+    ctx = HealContext(
+        owner=owner,
+        name=name,
+        number=number,
+        token=token,
+        llm_token=llm_token,
+        model=model,
+        use_llm=use_llm,
+        dry_run=dry_run,
+        chat_url=chat_url,
+        execute=execute,
+        open_pr=open_pr,
+        pull=pull,
+        files=files,
+        sha=sha,
+        failures=failures,
+        checks_note=checks_note,
     )
-    return _finish(
-        owner, name, number, token, body, source, dry_run, reproduction is not None, "heal"
-    )
+    return run_heal(ctx)
 
 
 def verify_comment(pull, files, token, model, failures=None, checks_note=None, url=None):
