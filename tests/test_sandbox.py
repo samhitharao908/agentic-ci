@@ -18,6 +18,8 @@ from agentic_ci.sandbox import (
     docker_argv,
     files_after_diff,
     fix_argv,
+    install_requirements,
+    parse_requirements_text,
     pip_packages,
     reproduce,
     run_command,
@@ -94,6 +96,73 @@ class CommandParseTest(unittest.TestCase):
         self.assertNotIn("torch", packages)
         self.assertNotIn("sentence-transformers", packages)
         self.assertNotIn("openai", packages)
+        self.assertIn("pytest", packages)
+
+    def test_install_deps_keeps_a_pin_and_refuses_a_url_and_torch(self):
+        specs, refused = parse_requirements_text(
+            "\n".join(
+                [
+                    "pymupdf==1.24.0",
+                    "torch",
+                    "https://evil.example/pkg.tgz",
+                    "--index-url https://pypi.org/simple",
+                    "git+https://example.invalid/pkg.git",
+                ]
+            )
+        )
+        self.assertEqual(specs, ["pymupdf==1.24.0"])
+        self.assertTrue(any("torch" in line for line in refused))
+        self.assertTrue(any("evil.example" in line for line in refused))
+
+    def test_install_deps_does_not_open_the_network_for_a_bad_file(self):
+        directory = tempfile.TemporaryDirectory()
+        try:
+            pathlib.Path(directory.name, "requirements.txt").write_text(
+                "https://evil.example/pkg.tgz\n"
+            )
+            with mock.patch("agentic_ci.sandbox._docker_once") as docker:
+                note = install_requirements(directory.name, "requirements.txt")
+        finally:
+            directory.cleanup()
+        docker.assert_not_called()
+        self.assertIn("Nothing installed", note)
+
+    def test_install_deps_asks_pip_only_for_the_accepted_spec(self):
+        directory = tempfile.TemporaryDirectory()
+        try:
+            root = pathlib.Path(directory.name)
+            root.joinpath("requirements.txt").write_text("pymupdf==1.24.0\ntorch\n")
+            bindir = root.joinpath(".agentic-venv", "bin")
+            bindir.mkdir(parents=True)
+            bindir.joinpath("python").write_text("")
+            with mock.patch(
+                "agentic_ci.sandbox._docker_once", return_value=(0, "", "")
+            ) as docker:
+                note = install_requirements(directory.name, "requirements.txt")
+        finally:
+            directory.cleanup()
+        docker.assert_called_once()
+        argv = docker.call_args.args[0]
+        self.assertIn("pymupdf==1.24.0", argv)
+        self.assertNotIn("torch", argv)
+        self.assertEqual(docker.call_args.kwargs["network"], "bridge")
+        self.assertIn("Installed into the sandbox venv: pymupdf==1.24.0.", note)
+        self.assertIn("torch", note)
+
+    def test_write_file_stays_inside_the_checkout(self):
+        directory = tempfile.TemporaryDirectory()
+        session = SandboxSession("file://unused", "abc", None, runner=run_command)
+        session.work = directory.name
+        try:
+            session.write_file("requirements.txt", "pymupdf==1.24.0")
+            text = pathlib.Path(directory.name, "requirements.txt").read_text()
+            self.assertEqual(text, "pymupdf==1.24.0\n")
+            with self.assertRaises(SandboxError):
+                session.write_file("../outside.txt", "nope")
+            with self.assertRaises(SandboxError):
+                session.write_file(".git/config", "nope")
+        finally:
+            directory.cleanup()
 
     def test_github_checkout_downloads_the_archive_with_the_api_token(self):
         buffer = io.BytesIO()

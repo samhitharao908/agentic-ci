@@ -53,36 +53,7 @@ _TEST_FILE = re.compile(
     re.IGNORECASE,
 )
 USE_CASES = ("heal", "verify")
-_VERIFY_COMMANDS = [["python3", "-m", "pytest", "-q"]]
-_VERIFY_REPAIRS = 2
-_AGENT_STEPS = 14
 _RUN_FENCE = re.compile(r"```run\s*\n(.*?)```", re.DOTALL | re.IGNORECASE)
-_DONE_FENCE = re.compile(r"```done\b", re.IGNORECASE)
-_VERIFY_AGENT_SYSTEM = (
-    "You are a gated verification agent. You operate a sandbox yourself. "
-    "You are not a code reviewer. Do not comment on style or refactor production code. "
-    "Call only apply_patch, run, and done. Do not call repo_browser or any other function. "
-    "If apply_patch arguments fail to parse, write a ```diff fence instead. "
-    "You may also write these fences instead of calling tools.\n"
-    "1. apply_patch / ```diff: first, tests only (tests/test_*.py, test_*.py, *_test.py, "
-    "tests/conftest.py, conftest.py). "
-    "New files: --- /dev/null, +++ b/tests/test_name.py, @@ -0,0 +1,N @@, every line starts with +. "
-    "Patches stack on the current tree; a full --- /dev/null file overwrites. Prefer a full new file. "
-    "After pytest exits 1, apply a minimal production bugfix. Do not change test files then.\n"
-    "2. run / ```run: one allowlisted command, usually python3 -m pytest -q. "
-    "Allowed: ruff, pytest, python/python3 -m pytest|unittest|compileall|ruff. No shell, no pip, no network.\n"
-    "3. done / ```done after pytest has passed, or if a production fix cannot be verified.\n"
-    "The sandbox venv has numpy and faiss-cpu (and other small packages from requirements.txt). "
-    "PYTHONPATH includes src/. You cannot pip install. Do not import sentence-transformers, torch, or openai; "
-    "stub those in tests/conftest.py or sys.modules if production code needs them. "
-    "After a diff is applied you must run a command. "
-    "Do not stub numpy or faiss; they are in the sandbox venv. "
-    "Stub only sentence_transformers, torch, or openai in tests/conftest.py. "
-    "Production patches need --- a/path +++ b/path and context that matches the file. "
-    "If pytest exits 2 (import/syntax), fix the tests and run again. Do not stop. "
-    "If pytest exits 1 (assertions), do not rewrite tests to pass. Patch production source, then run pytest again. "
-    "If pytest exits 0, use done."
-)
 _COLLECTION_HINT = re.compile(
     r"ImportError|ModuleNotFoundError|SyntaxError|IndentationError|"
     r"ERROR collecting|no tests ran|UsageError|collected 0 item",
@@ -1286,161 +1257,6 @@ def _result_output(verdict):
     return text
 
 
-def verify_user_prompt(pull, files, failures=None, checks_note=None):
-    title = pull.get("title") or ""
-    author = (pull.get("user") or {}).get("login") or "unknown"
-    description = (pull.get("body") or "").strip()[:2000]
-    chunks = []
-    for item in files:
-        header = "{0} ({1}, +{2}/-{3})".format(
-            item["filename"], item["status"], item["additions"], item["deletions"]
-        )
-        if item["patch"]:
-            chunks.append(header + "\n" + item["patch"])
-        else:
-            chunks.append(header)
-    prompt = (
-        "Generate tests for this pull request, apply them with a ```diff, "
-        "then run them yourself with a ```run fence. "
-        "If pytest exits 1, apply a minimal production fix (not tests) and run pytest again.\n\n"
-        "Title: {0}\nAuthor: {1}\nDescription:\n{2}\n\nDiff excerpts:\n{3}"
-    ).format(
-        title,
-        author,
-        description or "(none)",
-        "\n\n".join(chunks) or "(none)",
-    )
-    if failures:
-        prompt += "\n\nOptional failure context (regression test, not a review):\n{0}".format(
-            _failure_block(failures, checks_note)
-        )
-    return prompt
-
-
-def drive_verify_agent(session, llm_token, model, user_prompt, url=None):
-    """Let the model apply diffs and run allowlisted commands in one sandbox session."""
-    deps = getattr(session, "deps_note", None)
-    transcript = []
-    if isinstance(deps, str) and deps.strip():
-        user_prompt = "Sandbox setup:\n{0}\n\n{1}".format(deps.strip(), user_prompt)
-        transcript.append("Sandbox setup: {0}".format(deps.strip()))
-    messages = [
-        {"role": "system", "content": _VERIFY_AGENT_SYSTEM},
-        {"role": "user", "content": user_prompt},
-    ]
-    last_passed = False
-    assertion_failed = False
-    for step in range(_AGENT_STEPS):
-        reply = complete(
-            llm_token, messages, model=model, max_tokens=900, url=url, tools=True
-        )
-        transcript.append("### Agent step {0}\n\n{1}".format(step + 1, reply))
-        messages.append({"role": "assistant", "content": reply})
-        notes = []
-        diff = extract_diff(reply)
-        argv = extract_run(reply)
-        raw_run = _RUN_FENCE.search(reply or "") is not None
-        if diff:
-            if not assertion_failed:
-                if not _diff_only_tests(diff):
-                    session.reset()
-                    notes.append("Refused: the diff is not tests-only. Worktree reset.")
-                    diff = None
-                else:
-                    try:
-                        session.apply_diff(diff)
-                        notes.append("Applied the test diff in the sandbox.")
-                    except SandboxError as exc:
-                        notes.append(_apply_failure_note(session, diff, exc))
-            elif not _diff_only_production(diff):
-                notes.append(
-                    "Refused: after pytest exit 1, patch production files only. "
-                    "Do not rewrite tests."
-                )
-                diff = None
-            else:
-                try:
-                    session.apply_diff(diff)
-                    notes.append("Applied the production fix in the sandbox.")
-                except SandboxError as exc:
-                    notes.append(_apply_failure_note(session, diff, exc))
-        if raw_run and argv is None:
-            notes.append("Refused: that command is not allowlisted.")
-        elif argv:
-            try:
-                result = session.run(argv)
-            except SandboxError as exc:
-                result = None
-                notes.append("Command not run: {0}".format(exc))
-            if result:
-                code = result.get("returncode")
-                output = (result.get("output") or "")[-1500:]
-                notes.append("`{0}` exit {1}\n{2}".format(" ".join(argv), code, output))
-                last_passed = code == 0
-                fake = {"applied": True, "results": [result]}
-                if code != 0 and _BROKEN_STUB.search(output):
-                    last_passed = False
-                    notes.append(
-                        "Do not stub numpy or faiss. Remove those stubs from tests/conftest.py "
-                        "(--- /dev/null rewrite), keep only sentence_transformers/torch/openai "
-                        "stubs, and run pytest again. Do not change production for this."
-                    )
-                elif code == 1 and not _pytest_needs_repair(fake):
-                    assertion_failed = True
-                    last_passed = False
-                    notes.append(
-                        "Tests ran and failed. Do not rewrite assertions. "
-                        "Apply a minimal production fix with ```diff, then run pytest again."
-                    )
-                elif code != 0 and _STUB_HINT.search(output):
-                    notes.append(
-                        "numpy and faiss-cpu should already be in the sandbox venv. "
-                        "Do not stub numpy or faiss. Re-run python3 -m pytest. "
-                        "Stub only sentence_transformers, torch, or openai in tests/conftest.py. "
-                        "Do not pip install. Do not use ```done yet."
-                    )
-                elif code != 0 and _HEAVY_IMPORT.search(output):
-                    notes.append(
-                        "Stub sentence_transformers, torch, and openai in tests/conftest.py "
-                        "(set SentenceTransformer). Do not stub numpy or faiss. "
-                        "Rewrite conftest as --- /dev/null and run pytest again. Do not pip install."
-                    )
-        done = _DONE_FENCE.search(reply or "") is not None
-        if notes:
-            observation = "Sandbox:\n" + "\n\n".join(notes)
-            transcript.append(observation)
-            messages.append({"role": "user", "content": observation})
-        elif done:
-            break
-        elif diff and not argv:
-            messages.append(
-                {
-                    "role": "user",
-                    "content": (
-                        "The diff was applied. Run an allowlisted command:\n"
-                        "```run\npython3 -m pytest -q\n```"
-                    ),
-                }
-            )
-        else:
-            if assertion_failed:
-                nudge = (
-                    "No tool used. Write a ```diff of a production fix and a ```run of pytest, "
-                    "or ```done```."
-                )
-            else:
-                nudge = (
-                    "No tool used. Write a ```diff of tests and/or a ```run command, or ```done```."
-                )
-            messages.append({"role": "user", "content": nudge})
-        if done:
-            break
-    return {
-        "transcript": "\n\n".join(transcript),
-        "passed": last_passed,
-        "assertion_failed": assertion_failed,
-    }
-
 
 def _run_verify(
     repo,
@@ -1454,7 +1270,9 @@ def _run_verify(
     execute=True,
     open_pr=True,
 ):
-    """Generate tests, run them, and if they fail, verify a production fix. Propose a PR only if pytest passes."""
+    """Load the pull request and hand it to the verify agent."""
+    from agentic_ci.verify_agent import run_verify
+
     owner, name = parse_repo(repo)
     if use_llm is None:
         use_llm = bool(llm_token)
@@ -1468,20 +1286,6 @@ def _run_verify(
     files = summarize_files(fetch_files(owner, name, number, token))
     sha = ((pull.get("head") or {}).get("sha")) or ""
     failures, checks_note = load_failures(owner, name, sha, token)
-    source = "llm"
-    header = "\n".join(
-        [
-            "### agentic-ci",
-            "",
-            "_Use case: verify (the agent writes tests, runs them, and if they fail, a production fix)._",
-            "",
-        ]
-    )
-    footer = (
-        "\n\n_Use case `verify`. The agent ran allowlisted commands in the sandbox. "
-        "The original branch was not updated._\n"
-    )
-
     if not execute:
         body = verify_comment(
             pull,
@@ -1495,57 +1299,21 @@ def _run_verify(
         body = body.rstrip() + (
             "\n\nTest run:\n\n- Generated tests were not run (--no-execute). Nothing was applied.\n"
         )
-        return _finish(owner, name, number, token, body, source, dry_run, False, "verify")
+        return _finish(owner, name, number, token, body, "llm", dry_run, False, "verify")
 
-    clone_url, head_sha = _clone_target(pull, owner, name)
-    session = SandboxSession(clone_url, head_sha, token)
-    ran = True
-    verified = None
-    purpose = "tests"
-    try:
-        session.open()
-        driven = drive_verify_agent(
-            session,
-            llm_token,
-            model,
-            verify_user_prompt(pull, files, failures, checks_note),
-            url=chat_url,
-        )
-        body = header + driven["transcript"] + footer
-        if driven.get("passed"):
-            diff_text = session.diff_text()
-            if diff_text:
-                verified = diff_text
-                if not _diff_only_tests(diff_text):
-                    purpose = "fix"
-            else:
-                body = body.rstrip() + (
-                    "\n\n- pytest passed but the sandbox had no diff. A PR was not opened.\n"
-                )
-        elif driven.get("assertion_failed"):
-            body = body.rstrip() + (
-                "\n\n- pytest ran and failed. That is a verification finding. "
-                "Tests were not rewritten to pass. A production fix was not verified. "
-                "A PR was not opened.\n"
-            )
-        else:
-            body = body.rstrip() + (
-                "\n\n- The agent did not get a passing sandbox run. A PR was not opened.\n"
-            )
-    finally:
-        session.close()
-
-    body = _maybe_open_pr(
-        body,
-        pull,
+    return run_verify(
         owner,
         name,
         number,
         token,
-        sha,
-        verified,
+        llm_token,
+        model,
         dry_run,
+        chat_url,
         open_pr,
-        purpose=purpose,
+        pull,
+        files,
+        sha,
+        failures,
+        checks_note,
     )
-    return _finish(owner, name, number, token, body, source, dry_run, ran, "verify")

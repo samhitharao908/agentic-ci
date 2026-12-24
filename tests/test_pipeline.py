@@ -1336,6 +1336,39 @@ class VerifyUseCaseTest(unittest.TestCase):
         self.assertIn("Tests PR:", result["body"])
         self.assertNotIn("Fix PR:", result["body"])
 
+    def test_write_file_then_install_deps_are_dispatched(self):
+        draft = "\n".join(
+            [
+                "```write",
+                "requirements.txt",
+                "pymupdf==1.24.0",
+                "```",
+                "```install",
+                "requirements.txt",
+                "```",
+                "```done",
+                "```",
+            ]
+        )
+        session = mock.Mock()
+        session.install_deps.return_value = "Installed into the sandbox venv: pymupdf==1.24.0."
+        checks, status = _quiet_checks()
+        with mock.patch("agentic_ci.pipeline.fetch_pull", return_value=PULL), mock.patch(
+            "agentic_ci.pipeline.fetch_files", return_value=FILES
+        ), checks, status, mock.patch(
+            "agentic_ci.pipeline.complete", return_value=draft
+        ), mock.patch("agentic_ci.pipeline.SandboxSession", return_value=session):
+            result = run(
+                "acme/app", 7, token=None, llm_token="gsk", dry_run=True, use_case="verify"
+            )
+        session.write_file.assert_called_once_with("requirements.txt", "pymupdf==1.24.0")
+        session.install_deps.assert_called_once_with("requirements.txt")
+        session.run.assert_not_called()
+        self.assertIn("Wrote requirements.txt.", result["body"])
+        self.assertIn("pymupdf==1.24.0", result["body"])
+        self.assertNotIn("Tests PR:", result["body"])
+        self.assertNotIn("Fix PR:", result["body"])
+
 
 class JobLogDownloadTest(unittest.TestCase):
     def test_zip_text_includes_the_step_file(self):
@@ -1548,7 +1581,7 @@ class LLMRequestTest(unittest.TestCase):
         self.assertTrue(sent["disable_tool_validation"])
         self.assertEqual(
             [item["function"]["name"] for item in sent["tools"]],
-            ["apply_patch", "run", "done"],
+            ["apply_patch", "write_file", "install_deps", "run", "done"],
         )
 
     def test_huggingface_request_omits_groq_only_fields(self):

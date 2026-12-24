@@ -13,9 +13,8 @@ GEMINI_CHAT_URL = "https://generativelanguage.googleapis.com/v1beta/openai/chat/
 GEMINI_DEFAULT_MODEL = "gemini-3.5-flash-lite"
 
 # gpt-oss was trained with native tools. Groq returns 400 tool_use_failed when
-# the model calls one and the request sent none. The verify loop declares these
-# three and converts the result back into the ```diff / ```run / ```done fences
-# the rest of the harness already executes.
+# the model calls one and the request sent none. The verify agent declares these
+# and the harness turns them back into fences it already knows how to run.
 _AGENT_TOOLS = [
     {
         "type": "function",
@@ -42,11 +41,59 @@ _AGENT_TOOLS = [
     {
         "type": "function",
         "function": {
+            "name": "write_file",
+            "description": (
+                "Create or overwrite one file in the checkout. "
+                "Use this for requirements.txt and for new test files. "
+                "Before pytest exits 1, only test files and a root requirements.txt. "
+                "After pytest exits 1, production files or requirements.txt. Do not rewrite tests then."
+            ),
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "path": {
+                        "type": "string",
+                        "description": "Path relative to the checkout, such as requirements.txt or tests/test_add.py.",
+                    },
+                    "content": {
+                        "type": "string",
+                        "description": "Full new text of the file.",
+                    },
+                },
+                "required": ["path", "content"],
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "install_deps",
+            "description": (
+                "Install packages from a requirements file the agent wrote. "
+                "This is the only sandbox step with network. "
+                "Default file is requirements.txt. "
+                "Lines are name and optional version pins. No URLs, git installs, or pip flags. "
+                "torch, sentence-transformers, and openai are refused."
+            ),
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "path": {
+                        "type": "string",
+                        "description": "requirements.txt, requirements-dev.txt, or requirements-test.txt.",
+                    }
+                },
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
             "name": "run",
             "description": (
                 "Run one allowlisted command in the sandbox. Allowed: ruff, pytest, "
                 "python/python3 -m pytest|unittest|compileall|ruff. Example: "
-                "python3 -m pytest -q"
+                "python3 -m pytest -q. No pip and no network."
             ),
             "parameters": {
                 "type": "object",
@@ -288,6 +335,14 @@ def _fences_from_blob(text):
             parts.append(fence)
     command = _extract_jsonish_string(text, "command") or _extract_jsonish_string(text, "cmd")
     lname = (_extract_jsonish_string(text, "name") or "").lower()
+    if "write" in lname and "patch" not in lname:
+        path = _extract_jsonish_string(text, "path") or _extract_jsonish_string(text, "filename")
+        content = _extract_jsonish_string(text, "content")
+        if path and content is not None:
+            parts.append(_file_fence(path, content))
+    if "install" in lname:
+        path = _extract_jsonish_string(text, "path") or "requirements.txt"
+        parts.append("```install\n{0}\n```".format(path))
     if command or any(token in lname for token in ("run", "shell", "bash", "exec")):
         if command:
             parts.append("```run\n{0}\n```".format(command.strip()))
@@ -365,20 +420,42 @@ def _file_marker(line, label):
     return path or None
 
 
+def _file_fence(path, content):
+    body = "" if content is None else str(content).replace("\r\n", "\n").strip("\n")
+    return "```write\n{0}\n{1}\n```".format(str(path).strip(), body)
+
+
 def _one_tool_to_fence(name, arguments):
+    lname = (name or "").lower()
     args = arguments
     if isinstance(args, str):
         try:
             args = json.loads(args)
         except ValueError:
-            args = {"patch": args} if args.strip() else {}
+            if "install" in lname:
+                args = {"path": args.strip() or "requirements.txt"}
+            elif "write" in lname and "patch" not in lname:
+                args = {"content": args}
+            else:
+                args = {"patch": args} if args.strip() else {}
     if not isinstance(args, dict):
         args = {}
-    lname = (name or "").lower()
     if "done" in lname and "apply" not in lname:
         note = args.get("note") or args.get("message") or ""
         body = note.strip()
         return "```done\n{0}\n```".format(body) if body else "```done\n```"
+    if "write" in lname and "patch" not in lname:
+        path = args.get("path") or args.get("filename") or args.get("file")
+        content = args.get("content")
+        if content is None:
+            content = args.get("text")
+        if path and content is not None:
+            return _file_fence(path, content)
+        return None
+    if "install" in lname:
+        path = args.get("path") or args.get("requirements") or "requirements.txt"
+        path = str(path).strip() or "requirements.txt"
+        return "```install\n{0}\n```".format(path)
     if any(token in lname for token in ("run", "shell", "bash", "exec", "command")):
         command = args.get("command") or args.get("cmd") or args.get("code") or args.get("argv")
         if isinstance(command, list):

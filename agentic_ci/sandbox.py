@@ -35,8 +35,28 @@ _PIP_ALLOW = {
     "pytest",
     "pytest-cov",
 }
+# Always installed when a verify session opens. The agent adds other packages
+# later with install_deps. These names are too large for the sandbox, so that
+# tool refuses them and the agent stubs the import instead.
+_PIP_HEAVY = {
+    "torch",
+    "torchvision",
+    "torchaudio",
+    "sentence-transformers",
+    "openai",
+    "tensorflow",
+    "tensorflow-cpu",
+}
 _REQ_FILES = ("requirements.txt", "requirements-dev.txt", "requirements-test.txt")
 _REQ_NAME = re.compile(r"^\s*([A-Za-z0-9_.-]+)")
+_REQ_SPEC = re.compile(
+    r"^(?P<name>[A-Za-z0-9][A-Za-z0-9._-]*)"
+    r"(?P<extra>\[[A-Za-z0-9._,-]+\])?"
+    r"(?P<ver>\s*(?:==|>=|<=|!=|~=|>|<)\s*[A-Za-z0-9.*+!_,-]+)?"
+    r"(?P<marker>\s*;\s*[A-Za-z0-9_.<>=!\s'\"(),]+)?"
+    r"$"
+)
+_MAX_WRITE = 200000
 _PY_LINE = re.compile(r"(?P<path>(?:[\w.-]+/)*[\w.-]+\.py):(?P<line>\d+)")
 SANDBOX_IMAGE = "agentic-ci-sandbox:local"
 _DOCKER_MISSING = (
@@ -801,12 +821,13 @@ def _ignore_venv(work):
 
 
 def pip_packages(work):
-    """Allowlisted wheels to install: numpy, faiss-cpu, plus matching requirements.txt names.
+    """Wheels installed when a verify session opens.
 
-    Heavy packages (torch, sentence-transformers, openai) are skipped so the
-    512 MB sandbox can still run. The agent cannot run pip itself.
+    numpy, faiss-cpu, and pytest, plus small names already listed in
+    requirements*.txt. Heavy packages are left out. The agent adds other
+    packages with install_deps after writing a requirements file.
     """
-    wanted = ["numpy", "faiss-cpu"]
+    wanted = ["numpy", "faiss-cpu", "pytest"]
     seen = {name.lower().replace("_", "-") for name in wanted}
     for filename in _REQ_FILES:
         path = os.path.join(work, filename)
@@ -902,8 +923,123 @@ def _docker_once(argv, work, timeout, network="none", memory="512m", tmpfs_size=
     return completed.returncode, output, ""
 
 
+def _requirements_filename(path):
+    relative = (path or "requirements.txt").strip().replace("\\", "/")
+    if relative.startswith("./"):
+        relative = relative[2:]
+    if relative not in _REQ_FILES:
+        raise SandboxError(
+            "install_deps only reads requirements.txt, requirements-dev.txt, or requirements-test.txt."
+        )
+    return relative
+
+
+def _safe_work_path(path):
+    """A relative checkout path. Rejects escapes, .git, and the sandbox venv."""
+    relative = (path or "").strip().replace("\\", "/")
+    if relative.startswith("./"):
+        relative = relative[2:]
+    if not relative or relative.startswith("/"):
+        raise SandboxError("Refusing to write a path outside the checkout.")
+    parts = [part for part in relative.split("/") if part not in ("", ".")]
+    if not parts or any(part in ("..", ".git", _VENV) for part in parts):
+        raise SandboxError("Refusing to write a path outside the checkout.")
+    return "/".join(parts)
+
+
+def parse_requirements_text(text):
+    """Split a requirements file into pip specs and refusal notes.
+
+    A spec is a package name, an optional extra, and an optional version pin.
+    URLs, VCS installs, flags, and packages that do not fit the sandbox are refused.
+    """
+    specs = []
+    refused = []
+    seen = set()
+    for raw in (text or "").splitlines():
+        line = raw.split("#", 1)[0].strip()
+        if not line:
+            continue
+        if line.startswith("-") or "://" in line or line.startswith("git+") or "\\" in line:
+            refused.append("{0}: only a name and an optional pin are installed.".format(line[:80]))
+            continue
+        match = _REQ_SPEC.match(line)
+        if not match:
+            refused.append("{0}: only a name and an optional pin are installed.".format(line[:80]))
+            continue
+        name = match.group("name").lower().replace("_", "-")
+        if name in _PIP_HEAVY or name.startswith("nvidia-"):
+            refused.append(
+                "{0}: too large for the sandbox. Stub it in tests/conftest.py.".format(name)
+            )
+            continue
+        spec = match.group("name")
+        if match.group("extra"):
+            spec += match.group("extra")
+        if match.group("ver"):
+            spec += re.sub(r"\s+", "", match.group("ver"))
+        if match.group("marker"):
+            spec += match.group("marker").rstrip()
+        key = spec.lower()
+        if key in seen:
+            continue
+        seen.add(key)
+        specs.append(spec)
+    return specs, refused
+
+
+def install_requirements(work, relative="requirements.txt"):
+    """Pip-install one requirements file. Network is on only for that pip call."""
+    try:
+        relative = _requirements_filename(relative)
+    except SandboxError as exc:
+        return str(exc)
+    full = os.path.join(work, relative)
+    if not os.path.isfile(full):
+        return (
+            "No {0} in the checkout. Write it with write_file, then call install_deps."
+        ).format(relative)
+    try:
+        with open(full, "r", encoding="utf-8") as handle:
+            text = handle.read()
+    except OSError as exc:
+        return "Could not read {0}: {1}".format(relative, exc.strerror or exc)
+    specs, refused = parse_requirements_text(text)
+    if not specs:
+        why = " ".join(refused) if refused else "The file has no package lines."
+        return "Nothing installed from {0}. {1}".format(relative, why)
+    _ignore_venv(work)
+    venv_python = "/work/{0}".format(_VENV)
+    if not _venv_present(work):
+        code, output, note = _docker_once(
+            ["python3", "-m", "venv", venv_python],
+            work,
+            timeout=60,
+        )
+        if code != 0:
+            return "Could not create a sandbox venv. {0}".format(note or output[:400])
+    pip = "/work/{0}/bin/pip".format(_VENV)
+    try:
+        code, output, note = _docker_once(
+            [pip, "install", "--no-cache-dir", "--disable-pip-version-check"] + specs,
+            work,
+            timeout=180,
+            network="bridge",
+            memory="1g",
+            tmpfs_size="256m",
+        )
+    except SandboxError as exc:
+        return str(exc)
+    if code != 0:
+        return "Could not install {0}. {1}".format(", ".join(specs), note or output[:400])
+    message = "Installed into the sandbox venv: {0}.".format(", ".join(specs))
+    if refused:
+        message += " Refused: {0}".format(" ".join(refused))
+    return message
+
+
 def install_project_deps(work):
-    """Create /work/.agentic-venv and pip-install allowlisted wheels. Network only here."""
+    """Create /work/.agentic-venv and pip-install the default wheels. Network only here."""
     _ignore_venv(work)
     packages = pip_packages(work)
     code, output, note = _docker_once(
@@ -1061,3 +1197,31 @@ class SandboxSession:
         if not self.work:
             return ""
         return _cached_diff(self.work)
+
+    def write_file(self, path, content):
+        """Create or overwrite one text file inside the checkout."""
+        if not self.work:
+            raise SandboxError("The sandbox session is closed.")
+        relative = _safe_work_path(path)
+        root = os.path.abspath(self.work)
+        full = os.path.abspath(os.path.join(root, *relative.split("/")))
+        if full != root and not full.startswith(root + os.sep):
+            raise SandboxError("Refusing to write a path outside the checkout.")
+        text = "" if content is None else str(content)
+        if len(text) > _MAX_WRITE:
+            raise SandboxError(
+                "Refusing to write a file larger than {0} characters.".format(_MAX_WRITE)
+            )
+        if text and not text.endswith("\n"):
+            text += "\n"
+        parent = os.path.dirname(full)
+        if parent:
+            os.makedirs(parent, exist_ok=True)
+        with open(full, "w", encoding="utf-8") as handle:
+            handle.write(text)
+
+    def install_deps(self, path="requirements.txt"):
+        """Install from a requirements file. Network is on only inside that pip call."""
+        if not self.work:
+            raise SandboxError("The sandbox session is closed.")
+        return install_requirements(self.work, path)
