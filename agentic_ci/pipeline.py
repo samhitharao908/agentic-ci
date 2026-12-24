@@ -104,6 +104,63 @@ def summarize_files(files):
     return lines
 
 
+_HEAD_FILE_CHARS = 12000
+_HEAD_TOTAL_CHARS = 24000
+_HEAD_SOURCE = re.compile(r"\.(py|toml|cfg|ini|txt|json|yml|yaml)$", re.IGNORECASE)
+
+
+def load_head_files(owner, repo, sha, files, token):
+    """Attach each changed file as it exists on the pull request head.
+
+    The patch is only the hunk. The head text is the full file on the feature branch.
+    """
+    if not sha:
+        return files
+    ordered = sorted(
+        list(files or []),
+        key=lambda item: (1 if _TEST_FILE.search(item.get("filename") or "") else 0, item.get("filename") or ""),
+    )
+    loaded = []
+    used = 0
+    for item in ordered:
+        copy = dict(item)
+        path = copy.get("filename") or ""
+        if path and _HEAD_SOURCE.search(path) and used < _HEAD_TOTAL_CHARS:
+            try:
+                text = fetch_file(owner, repo, path, sha, token)
+            except GitHubError:
+                text = None
+            if text:
+                if len(text) > _HEAD_FILE_CHARS:
+                    text = text[:_HEAD_FILE_CHARS] + "\n... (file truncated)\n"
+                copy["text"] = text
+                used += len(copy["text"])
+        loaded.append(copy)
+    return loaded
+
+
+def describe_changed_files(files):
+    """Prompt text for the changed files. A fetched head file replaces the hunk."""
+    chunks = []
+    for item in files or []:
+        header = "{0} ({1}, +{2}/-{3})".format(
+            item.get("filename") or "",
+            item.get("status") or "",
+            item.get("additions") or 0,
+            item.get("deletions") or 0,
+        )
+        text = item.get("text") or ""
+        if text:
+            chunks.append(
+                "{0}\nFull file on the pull request head:\n{1}".format(header, text.rstrip())
+            )
+        elif item.get("patch"):
+            chunks.append(header + "\n" + item["patch"])
+        else:
+            chunks.append(header)
+    return "\n\n".join(chunks) or "(none)"
+
+
 def _one_line(text, limit):
     flat = " ".join((text or "").split())
     return flat[:limit]
@@ -1169,42 +1226,35 @@ def _run_heal(
 
 
 def verify_comment(pull, files, token, model, failures=None, checks_note=None, url=None):
-    """Ask the model for test files only. This is not a code review."""
+    """Ask the model for its own tests, and a production fix only if the logic is wrong."""
     title = pull.get("title") or ""
     author = (pull.get("user") or {}).get("login") or "unknown"
     description = (pull.get("body") or "").strip()[:2000]
-    chunks = []
-    for item in files:
-        header = "{0} ({1}, +{2}/-{3})".format(
-            item["filename"], item["status"], item["additions"], item["deletions"]
-        )
-        if item["patch"]:
-            chunks.append(header + "\n" + item["patch"])
-        else:
-            chunks.append(header)
     system = (
-        "You generate tests for a pull request. You are not a code reviewer. "
-        "Do not comment on style, naming, architecture, or suggest production refactors. "
-        "Write one fenced ```diff that only adds pytest files "
-        "(tests/test_*.py, test_*.py, or *_test.py). "
-        "Each file starts with --- /dev/null and +++ b/tests/test_name.py, then "
-        "@@ -0,0 +1,N @@. Every new line must start with +. "
-        "Cover unit tests for changed functions, and a regression if the diff or log shows a bug. "
-        "Use pytest and the standard library only. Do not import numpy, faiss, "
-        "or any package that is not the standard library. Mock those if the code uses them. "
-        "Do not require network. Do not modify production source files."
+        "You read a pull request and the full text of each changed file on that branch. "
+        "You write new pytest files for the production behavior those files claim. "
+        "You are not a code reviewer. Do not edit test files that already exist. "
+        "Do not tell anyone to run the repository's existing tests. "
+        "A test that only checks that a call returns is not enough. "
+        "If the code promises an order, a nearest match, or a score direction, the test must assert it. "
+        "If that logic is wrong, include a minimal production fix in the same diff. "
+        "If the logic is fine, output only the new tests. "
+        "New tests start with --- /dev/null and +++ b/tests/test_name.py."
     )
     prompt = (
-        "Generate tests for this pull request. Output one ```diff of test files only.\n\n"
-        "Title: {0}\nAuthor: {1}\nDescription:\n{2}\n\nDiff excerpts:\n{3}"
+        "Read the full files below. They are the versions on the pull request branch. "
+        "Output one ```diff. Add your own tests for the behavior those files claim. "
+        "Include a production fix only if the logic is wrong. "
+        "Do not modify test files already in the pull request.\n\n"
+        "Title: {0}\nAuthor: {1}\nDescription:\n{2}\n\nChanged files:\n{3}"
     ).format(
         title,
         author,
         description or "(none)",
-        "\n\n".join(chunks) or "(none)",
+        describe_changed_files(files),
     )
     if failures:
-        prompt += "\n\nOptional failure context (use for a regression test, not a review):\n{0}".format(
+        prompt += "\n\nOptional failure context (fix production code, not a review):\n{0}".format(
             _failure_block(failures, checks_note)
         )
     text = complete(
@@ -1218,10 +1268,15 @@ def verify_comment(pull, files, token, model, failures=None, checks_note=None, u
         url=url,
     )
     footer = (
-        "_Use case `verify`. Tests run in the sandbox before they are proposed. "
-        "The original branch was not updated._"
+        "_Use case `verify`. The agent's own tests run in the sandbox before a fix is proposed. "
+        "The repository's existing tests are not run. The original branch was not updated._"
     )
-    parts = ["### agentic-ci", "", "_Use case: verify (generate tests, then run them)._", ""]
+    parts = [
+        "### agentic-ci",
+        "",
+        "_Use case: verify (generate tests for the changed files, then a production fix if they fail)._",
+        "",
+    ]
     parts.extend([text, "", footer])
     return "\n".join(parts)
 
@@ -1278,13 +1333,14 @@ def _run_verify(
         use_llm = bool(llm_token)
     if not use_llm or not llm_token:
         raise ValueError(
-            "Verification needs GEMINI_API_KEY, GROQ_API_KEY, HF_TOKEN, or LLM_API_KEY so the agent can generate tests. "
+            "Verification needs GEMINI_API_KEY, GROQ_API_KEY, HF_TOKEN, or LLM_API_KEY so the agent can generate tests for the changed files. "
             "Pass --llm, or use --use-case heal for the failure path."
         )
 
     pull = fetch_pull(owner, name, number, token)
     files = summarize_files(fetch_files(owner, name, number, token))
     sha = ((pull.get("head") or {}).get("sha")) or ""
+    files = load_head_files(owner, name, sha, files, token)
     failures, checks_note = load_failures(owner, name, sha, token)
     if not execute:
         body = verify_comment(
@@ -1297,7 +1353,7 @@ def _run_verify(
             url=chat_url,
         )
         body = body.rstrip() + (
-            "\n\nTest run:\n\n- Generated tests were not run (--no-execute). Nothing was applied.\n"
+            "\n\nTest run:\n\n- The sandbox was not run (--no-execute). Nothing was applied.\n"
         )
         return _finish(owner, name, number, token, body, "llm", dry_run, False, "verify")
 

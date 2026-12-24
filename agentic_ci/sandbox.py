@@ -970,7 +970,7 @@ def parse_requirements_text(text):
         name = match.group("name").lower().replace("_", "-")
         if name in _PIP_HEAVY or name.startswith("nvidia-"):
             refused.append(
-                "{0}: too large for the sandbox. Stub it in tests/conftest.py.".format(name)
+                "{0}: too large for the sandbox. Stub it in a new conftest.py that you write.".format(name)
             )
             continue
         spec = match.group("name")

@@ -21,10 +21,11 @@ _AGENT_TOOLS = [
         "function": {
             "name": "apply_patch",
             "description": (
-                "Apply a unified diff in the sandbox. First, tests only "
-                "(--- /dev/null, +++ b/tests/test_name.py). After pytest exit 1, "
-                "a minimal production bugfix is allowed. Codex apply_patch "
-                "(*** Begin Patch / *** Add File) is also accepted."
+                "Apply a unified diff in the sandbox. First, new test files only "
+                "(--- /dev/null, +++ b/tests/test_name.py). "
+                "Do not edit tests already in the repository. "
+                "After those tests exit 1, a minimal production bugfix is allowed. "
+                "Codex apply_patch (*** Begin Patch / *** Add File) is also accepted."
             ),
             "parameters": {
                 "type": "object",
@@ -44,16 +45,17 @@ _AGENT_TOOLS = [
             "name": "write_file",
             "description": (
                 "Create or overwrite one file in the checkout. "
-                "Use this for requirements.txt and for new test files. "
-                "Before pytest exits 1, only test files and a root requirements.txt. "
-                "After pytest exits 1, production files or requirements.txt. Do not rewrite tests then."
+                "Use this for a new test file and for a root requirements file "
+                "(requirements.txt, requirements-dev.txt, or requirements-test.txt). "
+                "Do not overwrite a test file already in the checkout. "
+                "After your tests exit 1, production files or requirements.txt. Do not rewrite tests then."
             ),
             "parameters": {
                 "type": "object",
                 "properties": {
                     "path": {
                         "type": "string",
-                        "description": "Path relative to the checkout, such as requirements.txt or tests/test_add.py.",
+                        "description": "Path relative to the checkout, such as tests/test_embed.py or requirements.txt.",
                     },
                     "content": {
                         "type": "string",
@@ -92,8 +94,11 @@ _AGENT_TOOLS = [
             "name": "run",
             "description": (
                 "Run one allowlisted command in the sandbox. Allowed: ruff, pytest, "
-                "python/python3 -m pytest|unittest|compileall|ruff. Example: "
-                "python3 -m pytest -q. No pip and no network."
+                "python/python3 -m pytest|unittest|compileall|ruff. "
+                "Pytest and unittest must name only the test files you wrote, for example "
+                "python3 -m pytest -q tests/test_embed.py. "
+                "Do not run pytest with no path. That would run the repository's existing tests. "
+                "No pip and no network."
             ),
             "parameters": {
                 "type": "object",
@@ -108,7 +113,7 @@ _AGENT_TOOLS = [
         "type": "function",
         "function": {
             "name": "done",
-            "description": "Stop the verify loop after pytest has been run.",
+            "description": "Stop after the tests you wrote have passed, or when a production fix cannot be verified.",
             "parameters": {
                 "type": "object",
                 "properties": {

@@ -15,7 +15,7 @@ def main(argv=None):
         description=(
             "Gated agentic CI harness. "
             "heal: re-run a failed check and propose a verified fix. "
-            "verify: generate tests, run them, and if they fail, a production fix; propose a PR only if pytest passes."
+            "verify: read the pull request, generate tests for the changed files, and propose a PR with a production fix only if those tests fail."
         )
     )
     parser.add_argument("--repo", required=True, help="owner/name")
@@ -24,7 +24,7 @@ def main(argv=None):
         "--use-case",
         choices=["heal", "verify"],
         default="heal",
-        help="heal (default) repairs a failed check. verify writes tests, runs them, and if they fail, a production fix.",
+        help="heal (default) repairs a failed check. verify generates its own tests for the changed files and proposes a production fix if they fail.",
     )
     parser.add_argument(
         "--dry-run",
@@ -86,7 +86,7 @@ def main(argv=None):
             result.get("use_case") or "heal", result["source"]
         )
         if result.get("reproduced") and result.get("use_case") == "verify":
-            note += "; generated tests were run in a temporary container"
+            note += "; the agent's own tests were run in a temporary container"
         elif result.get("reproduced"):
             note += "; failed commands were re-run in a temporary container"
         print("\n" + note, file=sys.stderr)
