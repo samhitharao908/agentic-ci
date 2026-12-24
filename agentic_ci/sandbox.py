@@ -22,7 +22,8 @@ _ALLOWED = {"ruff", "pytest"}
 _PYTHON = {"python", "python3"}
 _PYTHON_MODULES = {"pytest", "unittest", "compileall", "ruff"}
 _SHELL = set("|&;<>$`")
-_MAX_COMMANDS = 4
+_MAX_LOG_COMMANDS = 4
+_MAX_COMMANDS = 14
 _OUTPUT_LIMIT = 2000
 _VENV = ".agentic-venv"
 _PIP_ALLOW = {
@@ -68,7 +69,7 @@ def commands_from_log(log_text):
             continue
         seen.add(key)
         found.append(argv)
-        if len(found) >= _MAX_COMMANDS:
+        if len(found) >= _MAX_LOG_COMMANDS:
             break
     return found
 
@@ -372,7 +373,7 @@ def docker_argv(
         "-e",
         "XDG_CACHE_HOME=/tmp",
         "-e",
-        "PYTHONPATH=/work/src:/work",
+        "PYTHONPATH={0}".format(_sandbox_pythonpath(work)),
         SANDBOX_IMAGE,
         *list(argv),
     ]
@@ -583,19 +584,122 @@ def verify_diff(clone_url, sha, token, commands, diff_text, timeout=60, runner=N
 def _apply_diff(work, diff_text, token=None):
     if not (diff_text or "").strip():
         raise SandboxError("No diff to apply.")
-    applied = subprocess.run(
-        ["git", "apply", "--whitespace=nowarn", "-"],
-        cwd=work,
-        input=diff_text if diff_text.endswith("\n") else diff_text + "\n",
-        text=True,
-        capture_output=True,
-        timeout=30,
-    )
-    if applied.returncode != 0:
-        detail = (applied.stderr or "git apply failed").strip()
+    payload = diff_text if diff_text.endswith("\n") else diff_text + "\n"
+    last_detail = "git apply failed"
+    for extra in ([], ["--recount"]):
+        applied = subprocess.run(
+            ["git", "apply", "--whitespace=nowarn"] + extra + ["-"],
+            cwd=work,
+            input=payload,
+            text=True,
+            capture_output=True,
+            timeout=30,
+        )
+        if applied.returncode == 0:
+            return
+        last_detail = (applied.stderr or "git apply failed").strip()
         if token:
-            detail = detail.replace(token, "***")
-        raise SandboxError(detail[:300])
+            last_detail = last_detail.replace(token, "***")
+    if _apply_by_content(work, diff_text):
+        return
+    raise SandboxError(last_detail[:300])
+
+
+def _changed_blocks(diff_text):
+    """(path, old, new) replacement blocks from a unified diff, without context lines."""
+    blocks = []
+    path = None
+    old_lines = []
+    new_lines = []
+
+    def flush():
+        if path and old_lines:
+            old = "\n".join(old_lines) + "\n"
+            new = "\n".join(new_lines) + ("\n" if new_lines else "")
+            blocks.append((path, old, new))
+        old_lines[:] = []
+        new_lines[:] = []
+
+    for line in (diff_text or "").splitlines():
+        if line.startswith("diff --git "):
+            flush()
+            path = None
+            continue
+        if line.startswith("--- "):
+            flush()
+            continue
+        if line.startswith("+++ "):
+            raw = line[4:].strip()
+            if raw.startswith("b/"):
+                raw = raw[2:]
+            path = None if (not raw or raw == "/dev/null") else raw.replace("\\", "/")
+            continue
+        if line.startswith("@@"):
+            flush()
+            continue
+        if not path:
+            continue
+        if line.startswith("+"):
+            new_lines.append(line[1:])
+        elif line.startswith("-"):
+            old_lines.append(line[1:])
+        elif line.startswith("\\"):
+            continue
+        else:
+            flush()
+    flush()
+    return blocks
+
+
+def _apply_by_content(work, diff_text):
+    """Replace unique removed line blocks when git apply cannot match hunk headers."""
+    updates = _changed_blocks(diff_text)
+    if not updates:
+        return False
+    root = os.path.abspath(work)
+    applied = 0
+    for path, old, new in updates:
+        full = os.path.abspath(os.path.join(work, path))
+        if full != root and not full.startswith(root + os.sep):
+            raise SandboxError("Refusing to write a path outside the checkout.")
+        if not os.path.isfile(full):
+            continue
+        with open(full, "r", encoding="utf-8") as handle:
+            text = handle.read()
+        if old not in text or text.count(old) != 1:
+            continue
+        with open(full, "w", encoding="utf-8") as handle:
+            handle.write(text.replace(old, new, 1))
+        applied += 1
+    return applied == len(updates) and applied > 0
+
+
+def file_excerpts(work, diff_text, limit=50):
+    """Numbered prefix of files a failed patch tried to change."""
+    paths = []
+    seen = set()
+    for line in (diff_text or "").splitlines():
+        if not line.startswith("+++ "):
+            continue
+        path = line[4:].strip()
+        if path.startswith("b/"):
+            path = path[2:]
+        path = path.replace("\\", "/")
+        if not path or path == "/dev/null" or path in seen:
+            continue
+        seen.add(path)
+        paths.append(path)
+    chunks = []
+    for path in paths[:4]:
+        full = os.path.join(work, path)
+        if not os.path.isfile(full):
+            chunks.append("{0}: (missing)".format(path))
+            continue
+        with open(full, "r", encoding="utf-8") as handle:
+            rows = handle.read().splitlines()
+        numbered = ["{0:4d}|{1}".format(index, row) for index, row in enumerate(rows[:limit], 1)]
+        chunks.append("{0}\n{1}".format(path, "\n".join(numbered)))
+    return "\n\n".join(chunks)
 
 
 def _read_changes(work):
@@ -704,9 +808,45 @@ def _venv_python(work, inside_container):
     return os.path.join(work, _VENV, "bin", "python")
 
 
+def _venv_present(work):
+    """True when the sandbox venv exists. python may be a container-only symlink."""
+    bindir = os.path.join(work, _VENV, "bin")
+    for name in ("python", "python3"):
+        try:
+            os.lstat(os.path.join(bindir, name))
+            return True
+        except OSError:
+            continue
+    return False
+
+
+def _venv_site_inside(work):
+    lib = os.path.join(work, _VENV, "lib")
+    if not os.path.isdir(lib):
+        return None
+    try:
+        names = os.listdir(lib)
+    except OSError:
+        return None
+    for name in sorted(names):
+        if name.startswith("python") and os.path.isdir(os.path.join(lib, name, "site-packages")):
+            return "/work/{0}/lib/{1}/site-packages".format(_VENV, name)
+    return None
+
+
+def _sandbox_pythonpath(work):
+    parts = []
+    site = _venv_site_inside(work)
+    if site:
+        parts.append(site)
+    if os.path.isdir(os.path.join(work, ".agentic-site")):
+        parts.append("/work/.agentic-site")
+    parts.extend(["/work/src", "/work"])
+    return ":".join(parts)
+
+
 def _bind_venv(argv, work, inside_container):
-    host_python = os.path.join(work, _VENV, "bin", "python")
-    if not os.path.isfile(host_python):
+    if not argv or not _venv_present(work):
         return list(argv)
     python = _venv_python(work, inside_container)
     program = os.path.basename(argv[0])

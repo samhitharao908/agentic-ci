@@ -337,6 +337,26 @@ class JobLogTest(unittest.TestCase):
         self.assertTrue(_diff_only_tests(diff))
         self.assertIn("@@ -0,0 +", diff)
 
+    def test_extract_diff_keeps_update_hunk_offsets(self):
+        comment = "\n".join(
+            [
+                "```diff",
+                "--- a/src/build_index.py",
+                "+++ b/src/build_index.py",
+                "@@ -16,3 +16,3 @@",
+                "     if not chunks:",
+                "-    vectors = np.ascontiguousarray(embed_chunks(chunks), dtype=np.float32)",
+                "+    vectors = np.array(embed_chunks(chunks), dtype=np.float32)",
+                "     if vectors.ndim != 2:",
+                "```",
+            ]
+        )
+        diff = extract_diff(comment)
+        self.assertIsNotNone(diff)
+        self.assertIn("--- a/src/build_index.py", diff)
+        self.assertIn("@@ -16,3 +16,3 @@", diff)
+        self.assertNotIn("@@ -1,", diff)
+
     def test_job_log_is_attached_from_the_actions_url(self):
         runs = {
             "check_runs": [
@@ -1237,6 +1257,84 @@ class VerifyUseCaseTest(unittest.TestCase):
         )
         self.assertIn("Fix PR:", result["body"])
         self.assertNotIn("Tests PR:", result["body"])
+
+    def test_broken_numpy_stub_is_not_a_production_fix(self):
+        draft = "\n".join(
+            [
+                "```diff",
+                "--- /dev/null",
+                "+++ b/tests/test_embed.py",
+                "@@ -0,0 +1,3 @@",
+                "+import numpy as np",
+                "+def test_ok():",
+                "+    assert np.ones(1).shape == (1,)",
+                "```",
+                "```run",
+                "python3 -m pytest -q",
+                "```",
+            ]
+        )
+        repair = "\n".join(
+            [
+                "```diff",
+                "--- /dev/null",
+                "+++ b/tests/conftest.py",
+                "@@ -0,0 +1,3 @@",
+                "+import sys",
+                "+from types import ModuleType",
+                "+sys.modules.setdefault('sentence_transformers', ModuleType('sentence_transformers'))",
+                "```",
+                "```run",
+                "python3 -m pytest -q",
+                "```",
+            ]
+        )
+        session = mock.Mock()
+        session.work = None
+        session.run.side_effect = [
+            {
+                "argv": ["python3", "-m", "pytest", "-q"],
+                "returncode": 1,
+                "output": "E AttributeError: module 'numpy' has no attribute 'ones'",
+                "note": "",
+            },
+            {
+                "argv": ["python3", "-m", "pytest", "-q"],
+                "returncode": 0,
+                "output": "1 passed",
+                "note": "",
+            },
+        ]
+        session.diff_text.return_value = "\n".join(
+            [
+                "--- /dev/null",
+                "+++ b/tests/test_embed.py",
+                "@@ -0,0 +1,3 @@",
+                "+import numpy as np",
+                "+def test_ok():",
+                "+    assert np.ones(1).shape == (1,)",
+                "--- /dev/null",
+                "+++ b/tests/conftest.py",
+                "@@ -0,0 +1,3 @@",
+                "+import sys",
+                "+from types import ModuleType",
+                "+sys.modules.setdefault('sentence_transformers', ModuleType('sentence_transformers'))",
+            ]
+        )
+        checks, status = _quiet_checks()
+        with mock.patch("agentic_ci.pipeline.fetch_pull", return_value=PULL), mock.patch(
+            "agentic_ci.pipeline.fetch_files", return_value=FILES
+        ), checks, status, mock.patch(
+            "agentic_ci.pipeline.complete", side_effect=[draft, repair, "```done\nok\n"]
+        ), mock.patch("agentic_ci.pipeline.SandboxSession", return_value=session):
+            result = run(
+                "acme/app", 7, token=None, llm_token="gsk", dry_run=True, use_case="verify"
+            )
+        self.assertEqual(session.apply_diff.call_count, 2)
+        self.assertIn("Do not stub numpy", result["body"])
+        self.assertNotIn("Apply a minimal production fix", result["body"])
+        self.assertIn("Tests PR:", result["body"])
+        self.assertNotIn("Fix PR:", result["body"])
 
 
 class JobLogDownloadTest(unittest.TestCase):

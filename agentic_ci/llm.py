@@ -404,8 +404,15 @@ def _diff_fence(unified):
 def patch_to_unified(text):
     """Turn Codex apply_patch text into a git-apply unified diff, or pass a unified diff through."""
     text = text or ""
-    if "*** Add File:" in text or "*** Update File:" in text or "*** Delete File:" in text:
-        return _from_apply_patch(text)
+    if (
+        "*** Add File:" in text
+        or "*** Update File:" in text
+        or "*** Delete File:" in text
+        or "Begin Patch" in text
+    ):
+        converted = _from_apply_patch(text)
+        if converted:
+            return converted
     return text if text.strip() else ""
 
 
@@ -425,12 +432,23 @@ def _from_apply_patch(text):
         text = extracted
     for line in text.splitlines():
         stripped = line.strip()
-        if stripped == "*** Begin Patch" or stripped.endswith("*** Begin Patch"):
+        if "Begin Patch" in stripped:
             continue
         if stripped == "*** End Patch" or stripped.startswith("*** End of File"):
             flush()
             kind = None
             path = None
+            body = []
+            continue
+        if (
+            kind is None
+            and stripped.endswith(".py")
+            and " " not in stripped
+            and not stripped.startswith("*")
+        ):
+            flush()
+            kind = "update"
+            path = stripped.lstrip("./")
             body = []
             continue
         added = _file_marker(stripped, "Add File")

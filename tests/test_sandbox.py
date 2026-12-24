@@ -12,6 +12,7 @@ from agentic_ci.sandbox import (
     SANDBOX_IMAGE,
     SandboxError,
     SandboxSession,
+    _bind_venv,
     checkout,
     commands_from_log,
     docker_argv,
@@ -122,7 +123,9 @@ class ReproduceTest(unittest.TestCase):
         _git(["init", "-q", "-b", "main"], path)
         _git(["config", "user.email", "test@example.com"], path)
         _git(["config", "user.name", "test"], path)
-        pathlib.Path(path, filename).write_text(source)
+        target = pathlib.Path(path, filename)
+        target.parent.mkdir(parents=True, exist_ok=True)
+        target.write_text(source)
         _git(["add", filename], path)
         _git(["commit", "-q", "-m", "sample"], path)
         sha = subprocess.run(
@@ -292,6 +295,65 @@ class ReproduceTest(unittest.TestCase):
             directory.cleanup()
         self.assertIsNone(session.work)
 
+    def test_bind_venv_uses_a_container_only_python_symlink(self):
+        with tempfile.TemporaryDirectory() as work:
+            bindir = pathlib.Path(work, ".agentic-venv", "bin")
+            bindir.mkdir(parents=True)
+            (bindir / "python").symlink_to("/usr/local/bin/python3.12-missing")
+            rewritten = _bind_venv(["python3", "-m", "pytest", "-q"], work, True)
+        self.assertEqual(
+            rewritten, ["/work/.agentic-venv/bin/python", "-m", "pytest", "-q"]
+        )
+
+    def test_docker_argv_puts_venv_site_packages_on_pythonpath(self):
+        with tempfile.TemporaryDirectory() as work:
+            site = pathlib.Path(work, ".agentic-venv", "lib", "python3.12", "site-packages")
+            site.mkdir(parents=True)
+            argv = docker_argv(["python3", "-m", "pytest", "-q"], work, "agentic-ci-test")
+        pythonpath = [item for item in argv if item.startswith("PYTHONPATH=")][0]
+        self.assertEqual(
+            pythonpath,
+            "PYTHONPATH=/work/.agentic-venv/lib/python3.12/site-packages:/work/src:/work",
+        )
+
+    def test_apply_diff_replaces_a_unique_line_when_the_hunk_header_is_wrong(self):
+        lines = ["x = {0}".format(index) for index in range(20)]
+        directory, url, sha = self._repo("src/mod.py", "\n".join(lines) + "\n")
+        diff = "\n".join(
+            [
+                "--- a/src/mod.py",
+                "+++ b/src/mod.py",
+                "@@ -1,3 +1,3 @@",
+                " x = 14",
+                "-x = 15",
+                "+x = 99",
+                " x = 16",
+                "",
+            ]
+        )
+        session = SandboxSession(url, sha, None, runner=run_command)
+        try:
+            session.open()
+            session.apply_diff(diff)
+            text = pathlib.Path(session.work, "src", "mod.py").read_text()
+        finally:
+            session.close()
+            directory.cleanup()
+        self.assertIn("x = 99\n", text)
+        self.assertNotIn("x = 15\n", text)
+
+    def test_session_allows_more_than_four_commands(self):
+        directory, url, sha = self._repo("ok.py", "x = 1\n")
+        session = SandboxSession(url, sha, None, runner=run_command)
+        try:
+            session.open()
+            for _ in range(6):
+                result = session.run(["python3", "-m", "compileall", "."])
+                self.assertEqual(result["returncode"], 0, result["output"])
+        finally:
+            session.close()
+            directory.cleanup()
+
     def test_mechanical_fix_uses_the_injected_runner(self):
         directory, url, sha = self._repo("a.py", "x = 1\n")
         calls = []
@@ -341,7 +403,8 @@ class DockerArgvTest(unittest.TestCase):
         self.assertIn("--read-only", argv)
         self.assertEqual(argv[argv.index("--cap-drop") + 1], "ALL")
         self.assertIn("no-new-privileges", argv)
-        self.assertIn("PYTHONPATH=/work/src:/work", argv)
+        pythonpath = [item for item in argv if item.startswith("PYTHONPATH=")][0]
+        self.assertTrue(pythonpath.endswith("/work/src:/work"), pythonpath)
         self.assertEqual(argv[argv.index("--memory") + 1], "512m")
         self.assertEqual(argv[argv.index("--cpus") + 1], "1")
         self.assertEqual(argv[argv.index("--pids-limit") + 1], "128")

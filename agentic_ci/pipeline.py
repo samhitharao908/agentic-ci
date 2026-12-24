@@ -7,6 +7,7 @@ from agentic_ci.sandbox import (
     SandboxSession,
     _safe_argv,
     commands_from_log,
+    file_excerpts,
     files_after_diff,
     reproduce,
     verify_diff,
@@ -23,7 +24,7 @@ from agentic_ci.github import (
     fetch_status,
     post_comment,
 )
-from agentic_ci.llm import DEFAULT_MODEL, complete
+from agentic_ci.llm import DEFAULT_MODEL, complete, patch_to_unified
 
 _PATCH_BUDGET = 6000
 _FILE_LIMIT = 20
@@ -75,6 +76,9 @@ _VERIFY_AGENT_SYSTEM = (
     "PYTHONPATH includes src/. You cannot pip install. Do not import sentence-transformers, torch, or openai; "
     "stub those in tests/conftest.py or sys.modules if production code needs them. "
     "After a diff is applied you must run a command. "
+    "Do not stub numpy or faiss; they are in the sandbox venv. "
+    "Stub only sentence_transformers, torch, or openai in tests/conftest.py. "
+    "Production patches need --- a/path +++ b/path and context that matches the file. "
     "If pytest exits 2 (import/syntax), fix the tests and run again. Do not stop. "
     "If pytest exits 1 (assertions), do not rewrite tests to pass. Patch production source, then run pytest again. "
     "If pytest exits 0, use done."
@@ -88,6 +92,15 @@ _STUB_HINT = re.compile(
     r"No module named ['\"]?(numpy|faiss|faiss\.[^'\"]+)['\"]?",
     re.IGNORECASE,
 )
+_HEAVY_IMPORT = re.compile(
+    r"No module named ['\"]?(sentence_transformers|torch|openai)['\"]?",
+    re.IGNORECASE,
+)
+_BROKEN_STUB = re.compile(
+    r"module ['\"]?(numpy|faiss)['\"]? has no attribute",
+    re.IGNORECASE,
+)
+_HUNK_AT = re.compile(r"^@@ -(\d+)(?:,\d+)? \+(\d+)(?:,\d+)? @@")
 
 
 def parse_repo(spec):
@@ -697,6 +710,41 @@ def _hunk_lines(body, new_file):
     return rows
 
 
+def _update_hunks_from_body(body):
+    """Rebuild update hunks, keeping the original @@ start lines."""
+    segments = []
+    header = None
+    rows = []
+
+    def flush():
+        cleaned = _hunk_lines("\n".join(rows), False)
+        if not cleaned:
+            return
+        old_n = sum(1 for row in cleaned if row.startswith(" ") or row.startswith("-"))
+        new_n = sum(1 for row in cleaned if row.startswith(" ") or row.startswith("+"))
+        start_old = start_new = 1
+        if header:
+            match = _HUNK_AT.match(header)
+            if match:
+                start_old = int(match.group(1))
+                start_new = int(match.group(2))
+        segments.append(
+            "@@ -{0},{1} +{2},{3} @@\n{4}".format(
+                start_old, old_n or 1, start_new, new_n or 1, "\n".join(cleaned)
+            )
+        )
+
+    for line in (body or "").splitlines():
+        if line.startswith("@@"):
+            flush()
+            header = line
+            rows = []
+            continue
+        rows.append(line)
+    flush()
+    return segments
+
+
 def _normalize_file_patch(old, new, body):
     old = _clean_diff_path(old)
     new = _clean_diff_path(new)
@@ -704,10 +752,10 @@ def _normalize_file_patch(old, new, body):
     if not path or path == "/dev/null":
         return None
     new_file = old == "/dev/null"
-    rows = _hunk_lines(body, new_file)
-    if not rows:
-        return None
     if new_file:
+        rows = _hunk_lines(body, True)
+        if not rows:
+            return None
         header = "@@ -0,0 +1,{0} @@".format(len(rows))
         return (
             "diff --git a/{0} b/{0}\n"
@@ -717,10 +765,10 @@ def _normalize_file_patch(old, new, body):
             "{1}\n"
             "{2}\n"
         ).format(path, header, "\n".join(rows))
-    old_n = sum(1 for row in rows if row.startswith(" ") or row.startswith("-"))
-    new_n = sum(1 for row in rows if row.startswith(" ") or row.startswith("+"))
-    header = "@@ -1,{0} +1,{1} @@".format(old_n or 1, new_n or 1)
-    return "--- a/{0}\n+++ b/{0}\n{1}\n{2}\n".format(path, header, "\n".join(rows))
+    hunks = _update_hunks_from_body(body)
+    if not hunks:
+        return None
+    return "--- a/{0}\n+++ b/{0}\n{1}\n".format(path, "\n".join(hunks))
 
 
 def _file_patches(text):
@@ -738,8 +786,6 @@ def _file_patches(text):
             new = lines[index + 1][4:].strip()
             index += 2
             body = []
-            if index < len(lines) and lines[index].startswith("@@"):
-                index += 1
             while index < len(lines):
                 nxt = lines[index]
                 if nxt.startswith("--- ") and index + 1 < len(lines) and lines[index + 1].startswith("+++ "):
@@ -821,6 +867,10 @@ def extract_diff(text):
     parts = _file_patches(text)
     if parts:
         return "".join(parts)
+    if "Begin Patch" in text:
+        converted = patch_to_unified(text)
+        if converted and "---" in converted and "+++" in converted:
+            return converted if converted.endswith("\n") else converted + "\n"
     candidates = [match.group(1).strip("\n") for match in _DIFF_FENCE.finditer(text)]
     candidates.extend(match.group(1).strip("\n") for match in _HUNK.finditer(text))
     found = None
@@ -1001,6 +1051,21 @@ def _diff_only_production(diff):
     if not paths:
         return False
     return all(not _TEST_FILE.search(path) for path in paths)
+
+
+def _apply_failure_note(session, diff, exc):
+    note = "git apply failed: {0}".format(exc)
+    work = getattr(session, "work", None)
+    if not work:
+        return note
+    extra = file_excerpts(work, diff)
+    if not extra:
+        return note
+    return (
+        "{0}\n\nCurrent files (use these line numbers and context in the next ```diff):\n{1}".format(
+            note, extra
+        )
+    )
 
 
 def _posted_result(source, body, url, dry_run, reproduced, use_case):
@@ -1270,13 +1335,14 @@ def verify_user_prompt(pull, files, failures=None, checks_note=None):
 def drive_verify_agent(session, llm_token, model, user_prompt, url=None):
     """Let the model apply diffs and run allowlisted commands in one sandbox session."""
     deps = getattr(session, "deps_note", None)
+    transcript = []
     if isinstance(deps, str) and deps.strip():
         user_prompt = "Sandbox setup:\n{0}\n\n{1}".format(deps.strip(), user_prompt)
+        transcript.append("Sandbox setup: {0}".format(deps.strip()))
     messages = [
         {"role": "system", "content": _VERIFY_AGENT_SYSTEM},
         {"role": "user", "content": user_prompt},
     ]
-    transcript = []
     last_passed = False
     assertion_failed = False
     for step in range(_AGENT_STEPS):
@@ -1300,7 +1366,7 @@ def drive_verify_agent(session, llm_token, model, user_prompt, url=None):
                         session.apply_diff(diff)
                         notes.append("Applied the test diff in the sandbox.")
                     except SandboxError as exc:
-                        notes.append("git apply failed: {0}".format(exc))
+                        notes.append(_apply_failure_note(session, diff, exc))
             elif not _diff_only_production(diff):
                 notes.append(
                     "Refused: after pytest exit 1, patch production files only. "
@@ -1312,7 +1378,7 @@ def drive_verify_agent(session, llm_token, model, user_prompt, url=None):
                     session.apply_diff(diff)
                     notes.append("Applied the production fix in the sandbox.")
                 except SandboxError as exc:
-                    notes.append("git apply failed: {0}".format(exc))
+                    notes.append(_apply_failure_note(session, diff, exc))
         if raw_run and argv is None:
             notes.append("Refused: that command is not allowlisted.")
         elif argv:
@@ -1327,7 +1393,14 @@ def drive_verify_agent(session, llm_token, model, user_prompt, url=None):
                 notes.append("`{0}` exit {1}\n{2}".format(" ".join(argv), code, output))
                 last_passed = code == 0
                 fake = {"applied": True, "results": [result]}
-                if code == 1 and not _pytest_needs_repair(fake):
+                if code != 0 and _BROKEN_STUB.search(output):
+                    last_passed = False
+                    notes.append(
+                        "Do not stub numpy or faiss. Remove those stubs from tests/conftest.py "
+                        "(--- /dev/null rewrite), keep only sentence_transformers/torch/openai "
+                        "stubs, and run pytest again. Do not change production for this."
+                    )
+                elif code == 1 and not _pytest_needs_repair(fake):
                     assertion_failed = True
                     last_passed = False
                     notes.append(
@@ -1337,10 +1410,15 @@ def drive_verify_agent(session, llm_token, model, user_prompt, url=None):
                 elif code != 0 and _STUB_HINT.search(output):
                     notes.append(
                         "numpy and faiss-cpu should already be in the sandbox venv. "
-                        "Use the venv interpreter (python3 -m pytest). If the import still "
-                        "fails, stub the missing module in tests/conftest.py, rewrite the "
-                        "test file as --- /dev/null, and run pytest again. Do not pip install. "
-                        "Do not use ```done yet."
+                        "Do not stub numpy or faiss. Re-run python3 -m pytest. "
+                        "Stub only sentence_transformers, torch, or openai in tests/conftest.py. "
+                        "Do not pip install. Do not use ```done yet."
+                    )
+                elif code != 0 and _HEAVY_IMPORT.search(output):
+                    notes.append(
+                        "Stub sentence_transformers, torch, and openai in tests/conftest.py "
+                        "(set SentenceTransformer). Do not stub numpy or faiss. "
+                        "Rewrite conftest as --- /dev/null and run pytest again. Do not pip install."
                     )
         done = _DONE_FENCE.search(reply or "") is not None
         if notes:
